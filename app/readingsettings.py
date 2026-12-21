@@ -1,4 +1,5 @@
-"""An edge-docked, session-only shortcut to the reader's shared settings menu."""
+"""A draggable, session-only menu of reading options."""
+from app.i18n import tr
 from app.themes import set_theme_style, theme_manager, ui_color
 from PyQt6.QtCore import QEvent, QPoint, QPropertyAnimation, QEasingCurve, QRect, QSize, QTimer, Qt
 from PyQt6.QtGui import QAction, QColor, QCursor, QIcon, QPainter, QPen, QRegion
@@ -21,13 +22,17 @@ class ReadingSettingsOrb(QToolButton):
         self.view = host.preview_view
         self.temporarily_hidden = False
         self.expanded = False
+        self._custom_position = None
+        self._press_position = None
+        self._drag_offset = QPoint()
+        self._dragging = False
         self.setObjectName('readingSettingsOrb')
         self.setFixedSize(self.SIZE, self.SIZE)
         self._reading_icon = toolbar_icon('reading-settings', '#0F766E', 24)
         self.setIconSize(QSize(24, 24))
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setAccessibleName('阅读设置')
+        self.setAccessibleName(tr('阅读设置'))
         set_theme_style(self, '''
             QToolButton#readingSettingsOrb {
                 min-width: 40px; min-height: 40px; padding: 0; border-radius: 14px;
@@ -53,14 +58,16 @@ class ReadingSettingsOrb(QToolButton):
         self.clicked.connect(self.open_settings)
         menu.aboutToShow.connect(self._menu_opened)
         menu.aboutToHide.connect(self._menu_closed)
-        self.hide_action = QAction('本次运行隐藏悬浮球', host)
+        self.hide_action = QAction(tr('本次运行隐藏悬浮球'), host)
         self.hide_action.triggered.connect(self.hide_temporarily)
-        self.restore_action = QAction(self._reading_icon, '显示阅读悬浮球', host)
+        self.restore_action = QAction(self._reading_icon, tr('显示阅读悬浮球'), host)
         self.restore_action.triggered.connect(self.restore)
+        self.visibility_action = QAction(tr('显示阅读悬浮球'), host)
+        self.visibility_action.setCheckable(True)
+        self.visibility_action.setChecked(True)
+        self.visibility_action.triggered.connect(self.set_visibility_preference)
         theme_manager().changed.connect(self._refresh_theme)
         self._refresh_theme()
-        menu.addSeparator()
-        menu.addAction(self.hide_action)
         self.view.setMouseTracking(True)
         self.view.installEventFilter(self)
         self.view.viewport().setMouseTracking(True)
@@ -78,6 +85,13 @@ class ReadingSettingsOrb(QToolButton):
     def _target(self, expanded=None):
         viewport = self.view.viewport()
         expanded = self.expanded if expanded is None else expanded
+        if self._custom_position is not None:
+            point = self._custom_position
+            x = max(0, min(point.x(), viewport.width() - self.SIZE))
+            y = max(0, min(point.y(), viewport.height() - self.SIZE))
+            if not expanded:
+                x = self.PEEK - self.SIZE if x < (viewport.width() - self.SIZE) / 2 else viewport.width() - self.PEEK
+            return viewport.pos() + QPoint(x, y)
         x = viewport.width() - (self.SIZE + 12 if expanded else self.PEEK)
         return viewport.pos() + QPoint(max(4, x), max(8, viewport.height() - self.SIZE - 20))
 
@@ -114,11 +128,13 @@ class ReadingSettingsOrb(QToolButton):
 
     def _near_edge(self, point):
         viewport = self.view.viewport()
+        if self._custom_position is not None:
+            return self.geometry().translated(-viewport.pos()).adjusted(-16, -16, 16, 16).contains(point)
         return (viewport.rect().contains(point) and point.x() >= viewport.width() - 108
                 and point.y() >= viewport.height() - 132)
 
     def _hide_if_away(self):
-        if self.settings_menu.isVisible() or not self.isVisible():
+        if (self._press_position is not None or self.settings_menu.isVisible() or not self.isVisible()):
             return
         point = self.view.viewport().mapFromGlobal(QCursor.pos())
         if self._near_edge(point):
@@ -144,14 +160,21 @@ class ReadingSettingsOrb(QToolButton):
         menu.ensurePolished()
         viewport = self.view.viewport()
         bounds = QRect(viewport.mapToGlobal(QPoint()), viewport.size()).adjusted(8, 8, -12, -12)
+        work_area = self.screen().availableGeometry()
+        bounds = bounds.intersected(work_area)
+        if bounds.isEmpty():
+            bounds = work_area
         bottom = min(self.view.mapToGlobal(self._target(True)).y() - 12, bounds.bottom() + 1)
         size = menu.sizeHint()
-        menu.popup(QPoint(max(bounds.left(), bounds.right() + 1 - size.width()),
+        right = self.mapToGlobal(self.rect().topRight()).x() + 1
+        menu.popup(QPoint(max(bounds.left(), min(right, bounds.right() + 1) - size.width()),
                           max(bounds.top(), bottom - size.height())))
         # 原生菜单显示后的尺寸可能与预估不同，按实际外框再次贴齐按钮上方。
         size = menu.frameGeometry().size()
-        menu.move(max(bounds.left(), bounds.right() + 1 - size.width()),
-                  max(bounds.top(), bottom - size.height()))
+        x = max(bounds.left(), min(right, bounds.right() + 1) - size.width())
+        y = max(bounds.top(), bottom - size.height())
+        menu.move(max(work_area.left(), min(x, work_area.right() + 1 - size.width())),
+                  max(work_area.top(), min(y, work_area.bottom() + 1 - size.height())))
 
     def hide_temporarily(self):
         self.temporarily_hidden = True
@@ -160,15 +183,22 @@ class ReadingSettingsOrb(QToolButton):
         self.hide_timer.stop()
         self.hide()
         self.sync()
-        self.host.statusBar().showMessage('本次运行已隐藏悬浮球；可从“视图 → 显示阅读悬浮球”恢复。', 6000)
+        self.host.statusBar().showMessage(tr('本窗口已隐藏阅读悬浮球，可在“视图 → 显示阅读悬浮球”中重新勾选。'), 6000)
 
     def restore(self):
-        self.temporarily_hidden = False
         if self.host.ws.pages:
             self.host.stack.setCurrentIndex(0)
+        self.set_visibility_preference(True)
+
+    def set_visibility_preference(self, show):
+        if not show:
+            self.hide_temporarily()
+            return
+        self.temporarily_hidden = False
         self.sync()
-        self.reveal()
-        self.hide_timer.start(self.HIDE_DELAY)
+        if self.isVisible():
+            self.reveal()
+            self.hide_timer.start(self.HIDE_DELAY)
 
     def shutdown(self):
         self.hide()
@@ -179,13 +209,22 @@ class ReadingSettingsOrb(QToolButton):
 
     def sync(self):
         available = bool(self.host.ws.pages)
+        self.host.default_reading_view_action.setEnabled(available and self.host._zoom_mode in ('page', 'width'))
+        self.host.default_reading_view_action.setToolTip(
+            tr('保存当前页面布局和适配方式，新打开的文档使用此设置')
+            if self.host._zoom_mode in ('page', 'width') else tr('先选择“适合页面”或“适合宽度”，再设为默认'))
         self.restore_action.setEnabled(available)
         self.hide_action.setEnabled(available and not self.temporarily_hidden)
+        self.visibility_action.setEnabled(available)
+        self.visibility_action.setChecked(not self.temporarily_hidden)
         layout = self.host.reading_layout_actions[self.host._reading_layout].text()
         zoom = self.host.reading_zoom_actions[self.host._zoom_mode].text()
-        hint = '\n阅读区较窄，当前暂用单页。' if self.host.reading_fallback_notice.isVisible() else ''
-        self.setToolTip(f'阅读设置\n{layout} · {zoom}{hint}\nCtrl+1 单页 · Ctrl+2 双页 · Ctrl+4 四页')
-        visible = available and self.parentWidget().isVisible() and not self.temporarily_hidden
+        hint = tr('\n阅读区较窄，当前暂用单页。') if self.host.reading_fallback_notice.isVisible() else ''
+        keys = ' · '.join(self.host.shortcut_manager.hint('reader.' + key, label)
+                          for key, label in (('single', tr('单页')), ('spread', tr('双页')), ('four', tr('四页'))))
+        self.setToolTip(tr('阅读设置\n{p0} · {p1}{p2}\n按住拖动可调整位置（本次运行有效）\n{p3}', p0=f'{layout}', p1=f'{zoom}', p2=f'{hint}', p3=f'{keys}'))
+        visible = (available and self.parentWidget().isVisible() and not self.temporarily_hidden
+                   and not (hasattr(self.host, 'immersive') and self.host.immersive.borderless))
         if not visible:
             self.animation.stop()
             self.hide_timer.stop()
@@ -201,9 +240,54 @@ class ReadingSettingsOrb(QToolButton):
         self.reveal()
         super().enterEvent(event)
 
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.reveal()
+            self._move(False)
+            self.hide_timer.stop()
+            self._press_position = event.globalPosition().toPoint()
+            self._drag_offset = self.mapFromGlobal(self._press_position)
+            self._dragging = False
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._press_position is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            point = event.globalPosition().toPoint()
+            if not self._dragging and (point - self._press_position).manhattanLength() < QApplication.startDragDistance():
+                return
+            self._dragging = True
+            self.setDown(False)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self._custom_position = self.view.viewport().mapFromGlobal(point) - self._drag_offset
+            self._move(False)
+            self._custom_position = self.pos() - self.view.viewport().pos()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            dragged = self._dragging
+            self._press_position = None
+            self._dragging = False
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            if dragged:
+                self.setDown(False)
+                self.hide_timer.start(self.HIDE_DELAY)
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
+
     def leaveEvent(self, event):
         self.hide_timer.start(self.HIDE_DELAY)
         super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._press_position = None
+        self._dragging = False
+        self.setDown(False)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        super().hideEvent(event)
 
     def moveEvent(self, event):
         # 保留贴边裁切，同时让滚动条仍能接收点击与拖动。
@@ -220,14 +304,15 @@ class ReadingSettingsOrb(QToolButton):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         # 图标跟随实际位置变化，收起途中再次靠近也能连续衔接。
         closed, opened = self._target(False), self._target(True)
-        progress = (closed.x() - self.x()) / max(1, closed.x() - opened.x())
+        progress = (closed.x() - self.x()) / (closed.x() - opened.x() or 1)
         opacity = max(0.0, min(1.0, progress))
         if opacity < 1:
             painter.setOpacity(1 - opacity)
             painter.setPen(QPen(QColor(ui_color('#0F766E')), 1.6, Qt.PenStyle.SolidLine,
                                 Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            painter.drawLine(8, 17, 5, 21)
-            painter.drawLine(5, 21, 8, 25)
+            start, tip = (8, 5) if closed.x() >= opened.x() else (self.SIZE - 8, self.SIZE - 5)
+            painter.drawLine(start, 17, tip, 21)
+            painter.drawLine(tip, 21, start, 25)
         if opacity > 0:
             painter.setOpacity(opacity)
             painter.translate(self.SIZE / 2, self.SIZE / 2)

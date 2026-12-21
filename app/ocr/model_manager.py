@@ -4,15 +4,15 @@ import json
 import os
 from pathlib import Path, PureWindowsPath
 import shutil
-import tempfile
 import time
 import uuid
 import zipfile
 
 from app.ocr.contracts import OCRError
-from app.output import check_cancel
+from app.output import check_cancel, output_mkdtemp
+from app.release_mirror import OCR_COMPATIBILITY, ocr_compatibility
 
-PROTOCOL = 1
+PROTOCOL = OCR_COMPATIBILITY[0]
 MODEL_NAMES = ('PP-OCRv6_det_small.onnx', 'PP-OCRv6_rec_small.onnx',
                'ch_ppocr_mobile_v2.0_cls_mobile.onnx', 'characters.txt')
 
@@ -42,8 +42,11 @@ def validate_runtime(directory=None, *, cancel=None):
         if manifest_path.stat().st_size > 1024 * 1024:
             raise OCRError('OCR 增强包清单异常，请重新安装。')
         manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
-        if (manifest['protocol'] != PROTOCOL or manifest['platform'] != 'win_amd64'
-                or manifest['rapidocr'] != '3.9.2' or manifest['onnxruntime'] != '1.23.2'):
+        try:
+            compatibility = ocr_compatibility(manifest)
+        except (AttributeError, ValueError):
+            compatibility = None
+        if compatibility != OCR_COMPATIBILITY:
             raise OCRError('OCR 增强包与当前程序不兼容，请安装对应版本。')
         files = manifest['files']
         required = {'runtime/ZhiXuOCR.exe', *(f'models/{name}' for name in MODEL_NAMES)}
@@ -99,7 +102,14 @@ def _check_runtime_paths(target, names, *temporary_roots):
                                f'安装位置：{target}')
 
 
-def install_runtime(archive, *, directory=None, progress=None, cancel=None):
+def _open_archive(archive, expected_sha256):
+    if expected_sha256 is None:
+        return Path(archive).open('rb')
+    from app.installerupdate import open_for_launch
+    return open_for_launch(Path(archive))
+
+
+def install_runtime(archive, *, directory=None, progress=None, cancel=None, expected_sha256=None):
     """Stage and validate a trusted local ZIP. Keep the previous installation as backup."""
     from app.storage import runtime_in_use
     target = Path(directory) if directory else default_runtime_dir()
@@ -113,9 +123,13 @@ def install_runtime(archive, *, directory=None, progress=None, cancel=None):
     moved_old = False
     installed = False
     try:
-        parent.mkdir(parents=True, exist_ok=True)
-        staging = Path(tempfile.mkdtemp(prefix='.ocr-install-', dir=parent))
-        with zipfile.ZipFile(archive) as bundle:
+        staging = Path(output_mkdtemp(parent, prefix='.ocr-install-', cancel=cancel))
+        with _open_archive(archive, expected_sha256) as stream, zipfile.ZipFile(stream) as bundle:
+            if expected_sha256 is not None:
+                stream.seek(0)
+                if hashlib.file_digest(stream, 'sha256').hexdigest() != expected_sha256:
+                    raise OCRError('OCR 增强包校验失败，请重新下载。')
+                check_cancel(cancel)
             entries = bundle.infolist()
             if (len(entries) > 10000 or sum(item.file_size for item in entries) > 1024 ** 3
                     or len({item.filename.casefold() for item in entries}) != len(entries)):
@@ -187,7 +201,7 @@ def relocate_runtime(source, destination, progress=None, cancel=None):
         return str(destination)
     validate_runtime(source, cancel=cancel)
     paths = list(tree_files(source, cancel))
-    staging = Path(tempfile.mkdtemp(prefix='.ocr-install-', dir=destination.parent))
+    staging = Path(output_mkdtemp(destination.parent, prefix='.ocr-install-', cancel=cancel))
     try:
         _check_runtime_paths(destination, [path.relative_to(source).as_posix() for path in paths], staging)
         for index, path in enumerate(paths):

@@ -4,6 +4,8 @@ import os
 from dataclasses import dataclass, field, replace
 from itertools import count
 
+from app.i18n import tr
+
 _instances = count(1)
 _revisions = count(1)
 _copy_groups = count(1)
@@ -21,6 +23,8 @@ class PageEdit:
 
     @property
     def operation(self):
+        if self.kind == 'color_cleanup':
+            return 'annotate' if dict(self.details).get('mode') == 'annotations' else 'content_edit'
         return 'content_edit' if self.kind in ('replace', 'mosaic', 'page_geometry') or self.kind.startswith(('image', 'seam_')) else 'annotate'
 
 
@@ -57,6 +61,29 @@ class PageRef:
         return replace(self, edits=(*self.edits, edit), revision=next(_revisions))
 
 
+def preferred_scope(selected, count, default='all'):
+    """Treat an explicit multi-selection as intent. A reading cursor is not a batch."""
+    if count > 1 and len(selected) == count:
+        return 'all'
+    return 'selected' if len(selected) > 1 else default
+
+
+def page_intervals(indices):
+    """Compact, one-based labels for sorted workspace indices."""
+    parts = []
+    first = previous = None
+    for row in indices:
+        if previous is not None and row != previous + 1:
+            parts.append(str(first + 1) if first == previous else f'{first + 1}–{previous + 1}')
+            first = row
+        if first is None:
+            first = row
+        previous = row
+    if first is not None:
+        parts.append(str(first + 1) if first == previous else f'{first + 1}–{previous + 1}')
+    return ', '.join(parts)
+
+
 def parse_page_range(spec: str, count: int) -> list[int]:
     """1-based workspace order, e.g. '1-3,5' -> [0, 1, 2, 4]."""
     return [i for seg in parse_range_segments(spec, count) for i in seg]
@@ -76,9 +103,9 @@ def parse_range_segments(spec: str, count: int) -> list[list[int]]:
     """Each comma-separated part is one group: '1-3,5' -> [[0, 1, 2], [4]]."""
     text = spec.translate(str.maketrans({"，": ",", "；": ",", ";": ",", "\u3000": " "})).strip()
     if not text:
-        raise ValueError("请输入页码范围，例如 1-3,5")
+        raise ValueError(tr("请输入页码范围，例如 1-3,5"))
     if count < 1:
-        raise ValueError("工作区没有页面")
+        raise ValueError(tr("工作区没有页面"))
     segments: list[list[int]] = []
     for raw in text.split(","):
         part = raw.strip()
@@ -91,14 +118,14 @@ def parse_range_segments(spec: str, count: int) -> list[list[int]]:
             else:
                 start = stop = int(part)
         except ValueError as exc:
-            raise ValueError(f"无法识别页码「{part}」") from exc
+            raise ValueError(tr("无法识别页码「{p0}」", p0=part)) from exc
         if start < 1 or stop < 1 or start > count or stop > count:
-            raise ValueError(f"页码 {start}-{stop} 超出当前 1–{count} 页")
+            raise ValueError(tr("页码 {p0}-{p1} 超出当前 1–{p2} 页", p0=start, p1=stop, p2=count))
         if start > stop:
-            raise ValueError(f"页码范围 {start}-{stop} 无效")
+            raise ValueError(tr("页码范围 {p0}-{p1} 无效", p0=start, p1=stop))
         segments.append(list(range(start - 1, stop)))
     if not segments:
-        raise ValueError("请输入页码范围，例如 1-3,5")
+        raise ValueError(tr("请输入页码范围，例如 1-3,5"))
     return segments
 
 
@@ -132,6 +159,8 @@ class Workspace:
         self.pages: list[PageRef] = []
         self.outline: tuple[OutlineEntry, ...] | None = None
         self.path: str | None = None
+        # A successful save owns its destination even when undo restores an older path.
+        self.last_saved_path: str | None = None
         self.select_all = False
         self.selected_index: int | None = None
         self.selected: set[int] = set()
@@ -146,7 +175,7 @@ class Workspace:
         self._dirty_value = False
         self._dirty_outline = None
 
-    def _fingerprint(self) -> tuple[tuple[PageRef, ...], str | None]:
+    def _fingerprint(self) -> tuple[tuple[PageRef, ...], str | None, tuple[OutlineEntry, ...] | None]:
         return (tuple(self.pages), self.path, self.outline)
 
     @property
@@ -193,6 +222,7 @@ class Workspace:
         self.last_error = None
 
     def rebase_to_saved_file(self, path: str, pages: list[PageRef]) -> None:
+        self.last_saved_path = path
         self.pages = list(pages)
         self.path = path
         self.protected_paths = set()
@@ -200,10 +230,18 @@ class Workspace:
         self._saved = self._fingerprint()
         self.last_error = None
 
+    def record_saved_snapshot(self, path: str, pages: list[PageRef], outline: tuple[OutlineEntry, ...] | None) -> None:
+        """Record a successful write while keeping edits made during that write."""
+        self.last_saved_path = path
+        self._restore(tuple(self.pages), path, self.outline)
+        self._saved = (tuple(pages), path, outline)
+        self.last_error = None
+
     def reset(self) -> None:
         self.pages = []
         self.outline = None
         self.path = None
+        self.last_saved_path = None
         self.select_all = False
         self.selected_index = None
         self.selected = set()
@@ -217,6 +255,7 @@ class Workspace:
         self.pages = self._unique_pages(pages)
         self.outline = None
         self.path = path
+        self.last_saved_path = None
         self.select_all = False
         self.selected_index = 0 if pages else None
         self.selected = {0} if pages else set()
@@ -227,8 +266,6 @@ class Workspace:
         self.protected_paths = set()
 
     def blocks_save_to(self, dest: str) -> bool:
-        if self.path is not None:
-            return False
         if not dest:
             return False
         return os.path.normcase(os.path.abspath(dest)) in self.protected_paths
@@ -243,8 +280,9 @@ class Workspace:
         return target in self.protected_paths
 
     def live_sources(self) -> set[str]:
-        """工作区页面和撤销栈都还可能用到的源文档，回收时这两边都不能碰。"""
+        """保留当前页、保存基线和撤销栈引用的源文档。"""
         ids = {p.source_id for p in self.pages}
+        ids.update(p.source_id for p in self._saved[0])
         for i in range(self.undo_stack.count()):
             command = self.undo_stack.command(i)
             if isinstance(command, _StateCommand):
@@ -285,19 +323,14 @@ class Workspace:
 
     def _restore(self, pages: tuple[PageRef, ...], path: str | None, outline=None) -> None:
         self.pages = list(pages)
-        self.path = path
+        self.path = self.last_saved_path or path
         self.outline = outline
-        # 保护名单只由「当前有没有落盘路径」和页面来源决定，必须跟着一起还原：
-        # 保存成功后名单会被清空，撤销回到合并态时若不同步重算，就能存回源文件了。
-        self.protected_paths = (
-            set()
-            if path is not None
-            else {
-                os.path.normcase(os.path.abspath(p.source_path))
-                for p in self.pages
-                if p.source_path
-            }
-        )
+        # Inserting B edits A; only the other sources remain protected.
+        owner = os.path.normcase(os.path.abspath(self.path)) if self.path else None
+        self.protected_paths = {
+            os.path.normcase(os.path.abspath(p.source_path)) for p in self.pages
+            if p.source_path and os.path.normcase(os.path.abspath(p.source_path)) != owner
+        }
         self._clamp_selection()
 
     def _clamp_selection(self) -> None:
@@ -358,17 +391,29 @@ class Workspace:
         self._push(pages, None if as_copy else self.path, text, outline=outline)
 
     def replace_page_with(self, index, incoming, *, outline=None):
-        if not 0 <= index < len(self.pages) or not incoming:
+        self.replace_pages_with({index: incoming}, outline=outline)
+
+    def replace_pages_with(self, replacements, *, outline=None):
+        """Replace any set of original rows in document order with one undo command."""
+        if not replacements or any(not 0 <= row < len(self.pages) or not parts
+                                   for row, parts in replacements.items()):
             raise ValueError("请先选择一页进行分割。")
-        old = self.pages[index]
-        incoming = self._unique_pages(incoming, self.pages)
-        pages = [*self.pages[:index], *incoming, *self.pages[index + 1:]]
+        pages, first, selected = [], {}, set()
+        for row, page in enumerate(self.pages):
+            if row not in replacements:
+                pages.append(page)
+                continue
+            parts = replacements[row]
+            first[page.page_id] = len(pages)
+            selected.update(range(len(pages), len(pages) + len(parts)))
+            pages.extend(parts)
+        pages = self._unique_pages(pages)
         entries = self.outline if outline is None else outline
         if entries is not None:
-            entries = tuple(replace(entry, target_id=incoming[0].page_id)
-                            if entry.target_id == old.page_id else entry for entry in entries)
+            entries = tuple(replace(entry, target_id=pages[first[entry.target_id]].page_id)
+                            if entry.target_id in first else entry for entry in entries)
         self._push(pages, self.path, "分割页面", outline=entries)
-        self.set_selection(set(range(index, index + len(incoming))), index)
+        self.set_selection(selected, min(selected))
 
     def set_outline(self, entries):
         previous = 0
@@ -410,15 +455,15 @@ class Workspace:
     def move_page(self, src: int, dst: int) -> None:
         self.move_pages([src], dst)
 
-    def move_pages(self, sources: list[int], dst: int) -> None:
-        """整组选区按原顺序移动；向前落在目标之前，向后落在目标之后。"""
+    def move_pages(self, sources: list[int], dst: int, *, at_gap: bool = False) -> None:
+        """拖到页间时 dst 已是插入位置。拖到页面时，向前放在该页前，向后放在该页后。"""
         n = len(self.pages)
         rows = sorted(set(sources))
         if not rows or any(row < 0 or row >= n for row in rows):
             return
-        if 0 <= dst < n and dst in rows:
+        if not at_gap and dst in rows:
             return
-        boundary = n if dst < 0 or dst >= n else dst + (dst > rows[0])
+        boundary = n if dst < 0 or dst >= n else dst + (not at_gap and dst > rows[0])
         start = boundary - sum(row < boundary for row in rows)
         chosen = set(rows)
         moving = [self.pages[row] for row in rows]
@@ -440,11 +485,6 @@ class Workspace:
             after = incoming + list(self.pages)
         else:
             after = list(self.pages[:at_index]) + incoming + list(self.pages[at_index:])
-        self.protected_paths = {
-            os.path.normcase(os.path.abspath(p.source_path))
-            for p in after
-            if p.source_path
-        }
         combined = self.outline
         if combined is not None:
             if outline is None:
@@ -458,7 +498,7 @@ class Workspace:
                 outline = roots
             combined = (*combined, *outline)
         action_text = "合并" if at_index is None else "插入"
-        self._push(after, None, action_text, outline=combined)
+        self._push(after, self.path, action_text, outline=combined)
 
     def merge_pages(self, incoming: list[PageRef], outline=None) -> None:
         self.insert_pages(incoming, at_index=None, outline=outline)

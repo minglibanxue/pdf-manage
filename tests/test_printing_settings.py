@@ -3,11 +3,11 @@ from pathlib import Path
 
 import pymupdf
 import pytest
-from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, QThreadPool
-from PyQt6.QtGui import QFontDatabase, QPageSize, QWheelEvent
-from PyQt6.QtPrintSupport import QPrinter
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, QThreadPool
+from PyQt6.QtGui import QColor, QFontDatabase, QHelpEvent, QPageSize, QPainter, QWheelEvent
+from PyQt6.QtPrintSupport import QPrinter, QPrinterInfo
 from PyQt6.QtTest import QSignalSpy, QTest
-from PyQt6.QtWidgets import QApplication, QComboBox, QStyle, QStyleOptionSpinBox
+from PyQt6.QtWidgets import QApplication, QComboBox, QStyle, QStyleOptionComboBox, QStyleOptionSpinBox, QToolTip, QWidget
 
 from app.pdfio import PdfStore
 from app.printing import PrintDialog, PrintOptions, build_sheets, face_cells, face_pages, render_pages_to_printer
@@ -41,8 +41,46 @@ def printing_case(qapp, tmp_path, monkeypatch):
     workspace.open_replace(store.load(str(source)), str(source))
     yield workspace, store, source, colors
     QThreadPool.globalInstance().waitForDone(5000)
+    # The test owns these parentless dialogs. Dispose of them before their store and QApplication.
+    for dialog in qapp.topLevelWidgets():
+        if isinstance(dialog, PrintDialog) and dialog.store is store:
+            dialog.deleteLater()
+    qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     workspace.reset()
     store.close_all()
+
+
+@pytest.mark.parametrize('batch', [False, True])
+def test_orientation_buttons_follow_current_sheet_and_manual_override(printing_case, qapp, batch):
+    from app.printing import _BatchPrintFile
+
+    ws, store, source, _ = printing_case
+    ws.pages[1] = ws.pages[1].rotated(90)
+    files = [_BatchPrintFile(str(source), list(ws.pages))] if batch else None
+    dialog = PrintDialog(None, None if batch else ws, store, files=files)
+    try:
+        if batch:
+            dialog._batch_read_on_show = False
+            dialog.batch_list.setCurrentRow(0)
+            dialog._select_batch_file()
+        dialog.radio_double.setChecked(True)
+        dialog._set_sheet_counter(0)
+        assert dialog.canvas.sheets[0].mixed
+        assert '正面横向，背面纵向' in dialog.orientation_caption.text()
+        buttons = dialog.combo_orient.group
+        buttons.button(1).click()
+        assert not buttons.button(1).icon().isNull() and buttons.button(0).icon().isNull()
+        assert dialog._collect_options().orientation == 'portrait'
+        assert all(s.front_portrait and s.back_portrait for s in dialog.canvas.sheets)
+        buttons.button(2).click()
+        assert all(not s.front_portrait and not s.back_portrait for s in dialog.canvas.sheets)
+        buttons.button(0).click()
+        assert not buttons.button(0).icon().isNull() and buttons.button(2).icon().isNull()
+        dialog._set_sheet_counter(1)
+        assert '当前横向' in dialog.orientation_caption.text()
+        assert dialog.canvas.sheets[0].mixed
+    finally:
+        dialog.close()
 
 
 def send_wheel(widget, delta):
@@ -51,6 +89,50 @@ def send_wheel(widget, delta):
                         Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
                         Qt.ScrollPhase.NoScrollPhase, False)
     QApplication.sendEvent(widget, event)
+
+
+@pytest.mark.parametrize("scope, subset, expected", [
+    ("all", "odd", [0, 2]), ("all", "even", [1]),
+    ("selected", "odd", [2]), ("selected", "even", [1]),
+    ("custom", "odd", [2]), ("custom", "even", [1]),
+])
+def test_print_page_subset_uses_document_numbers(printing_case, scope, subset, expected):
+    workspace, store, *_ = printing_case
+    workspace.set_selection({1, 2}, 1)
+    dialog = PrintDialog(None, workspace, store)
+    try:
+        assert dialog.radio_sel.isChecked()
+        if scope == "all":
+            dialog.radio_all.setChecked(True)
+        elif scope == "custom":
+            dialog.radio_custom.setChecked(True)
+            dialog.edit_range.setText("2-3")
+        dialog.combo_page_subset.setCurrentIndex(dialog.combo_page_subset.findData(subset))
+        assert dialog._collect_options().page_indices == expected
+        assert [sheet.front for sheet in dialog.canvas.sheets] == expected
+        dialog.check_reverse.setChecked(True)
+        assert [sheet.front for sheet in dialog.canvas.sheets] == expected[::-1]
+        dialog.combo_page_subset.setCurrentIndex(0)
+        assert dialog._collect_indices() == ([0, 1, 2] if scope == "all" else [1, 2])
+    finally:
+        dialog.close()
+
+
+def test_print_page_subset_empty_range_and_invalid_input(printing_case):
+    workspace, store, *_ = printing_case
+    dialog = PrintDialog(None, workspace, store)
+    try:
+        dialog.radio_custom.setChecked(True)
+        dialog.edit_range.setText("1")
+        dialog.combo_page_subset.setCurrentIndex(dialog.combo_page_subset.findData("even"))
+        assert dialog._collect_options().page_indices == []
+        assert not dialog.canvas.sheets and not dialog.btn_print.isEnabled()
+        assert dialog.label_range_error.text() == "所选范围内没有偶数页"
+        dialog.edit_range.clear()
+        assert dialog._collect_indices() == []
+        assert dialog.label_range_error.text() == "请输入页码范围"
+    finally:
+        dialog.close()
 
 
 @pytest.mark.parametrize("orientation", ["auto", "portrait", "landscape"])
@@ -136,6 +218,37 @@ def test_sidebar_wheel_scrolls_without_changing_focused_or_unfocused_controls(pr
         dialog.close()
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_binding_stays_next_to_duplex_without_advanced_settings(printing_case, qapp, batch):
+    workspace, store, *_ = printing_case
+    dialog = PrintDialog.for_files(None, []) if batch else PrintDialog(None, workspace, store)
+    dialog.resize(880, 600)
+    dialog.show()
+    try:
+        qapp.processEvents()
+        assert not dialog.duplex_field.isVisible()
+        dialog.sidebar_scroll.ensureWidgetVisible(dialog.radio_double)
+        dialog.radio_double.click()
+        QTest.qWait(60)
+        assert dialog.combo_duplex_mode.isVisible() and not dialog.advanced.isVisible()
+        assert dialog.sides_field.y() < dialog.duplex_field.y() < dialog.advanced_toggle.y()
+        view = dialog.sidebar_scroll.viewport()
+        bottom = dialog.combo_duplex_mode.mapTo(view, dialog.combo_duplex_mode.rect().bottomLeft())
+        assert view.rect().contains(bottom)
+        dialog.combo_duplex_mode.setCurrentIndex(dialog.combo_duplex_mode.findData('short_edge'))
+        assert dialog._collect_options().duplex == 'short_edge'
+        dialog.radio_single.click()
+        assert not dialog.duplex_field.isVisible() and dialog._collect_options().duplex == 'none'
+        dialog.radio_double.click()
+        assert dialog._collect_options().duplex == 'short_edge'
+        dialog.combo_layout.setCurrentIndex(dialog.combo_layout.findData('booklet'))
+        assert not dialog.sides_field.isVisible() and not dialog.duplex_field.isVisible()
+        dialog.combo_layout.setCurrentIndex(dialog.combo_layout.findData('normal'))
+        assert dialog.duplex_field.isVisible() and dialog._collect_options().duplex == 'short_edge'
+    finally:
+        dialog.close()
+
+
 @pytest.mark.parametrize("size", [(1120, 760), (880, 600)])
 def test_common_controls_and_vertical_layout_remain_discoverable(printing_case, qapp, size):
     workspace, store, _, _ = printing_case
@@ -147,7 +260,7 @@ def test_common_controls_and_vertical_layout_remain_discoverable(printing_case, 
         viewport = dialog.sidebar_scroll.viewport()
         assert not dialog.advanced.isVisible()
         for control in (dialog.combo_printer, dialog.edit_range, dialog.spin_copies,
-                        dialog.combo_paper, dialog.combo_orient, dialog.combo_nup):
+                        dialog.combo_paper, dialog.combo_orient, dialog.combo_scale, dialog.combo_nup):
             top = control.mapTo(viewport, QPoint(0, 0))
             bottom = top.y() + control.height()
             assert 0 <= top.y() and bottom <= viewport.height(), control.accessibleName()
@@ -198,3 +311,156 @@ def test_open_popup_keyboard_and_copy_steps_keep_working(printing_case, qapp):
         assert dialog.spin_copies.value() == 4
     finally:
         dialog.close()
+
+
+@pytest.mark.parametrize("theme", ["forest", "night"])
+@pytest.mark.parametrize("from_main_window", [False, True], ids=["explorer", "main-window"])
+def test_batch_print_paper_popup_has_opaque_surface(qapp, monkeypatch, theme, from_main_window):
+    from app.themes import current_theme, set_theme_style, theme_manager
+    from app.ui import STYLESHEET
+
+    monkeypatch.setattr(QPrinterInfo, "availablePrinterNames", lambda: [])
+    previous_theme = current_theme().key
+    theme_manager().apply(theme)
+    owner = QWidget() if from_main_window else None
+    if owner is not None:
+        set_theme_style(owner, STYLESHEET)
+    dialog = PrintDialog.for_files(owner, [])
+    dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+    combo = dialog.combo_paper
+    try:
+        dialog.show()
+        qapp.processEvents()
+        QTest.mouseClick(combo, Qt.MouseButton.LeftButton, pos=combo.rect().center())
+        qapp.processEvents()
+        assert combo.view().isVisible()
+        popup = combo.view().window().grab().toImage()
+        x = int(popup.width() * .82)
+        inset = round(12 * popup.devicePixelRatio())
+        samples = [popup.pixelColor(x, y) for y in range(inset, popup.height() - inset)]
+        assert samples and all(color.alpha() == 255 for color in samples)
+        assert QColor(current_theme().colors["surface"]) in samples
+    finally:
+        combo.hidePopup()
+        dialog.close()
+        dialog.deleteLater()
+        if owner is not None:
+            owner.deleteLater()
+        qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        theme_manager().apply(previous_theme)
+
+
+@pytest.mark.parametrize("size", [(880, 600), (1120, 760)])
+def test_single_print_keeps_properties_visible_and_passes_full_name(printing_case, qapp, monkeypatch, size):
+    workspace, store, *_ = printing_case
+    name = "Kyocera TASKalfa MZ2300 GX - Network Office Printer " * 2
+    opened = []
+    monkeypatch.setattr(QPrinterInfo, "availablePrinterNames", lambda: [name])
+    monkeypatch.setattr("app.printing.winprint.is_supported", lambda: True)
+    monkeypatch.setattr("app.printing.winprint.open_printer_properties", lambda device, **kw: opened.append(device))
+    dialog = PrintDialog(None, workspace, store)
+    dialog.combo_paper.addItem("Custom extra long paper name " * 4)
+    dialog.resize(*size)
+    dialog.show()
+    try:
+        for expanded in (False, True):
+            dialog.advanced_toggle.setChecked(expanded)
+            qapp.processEvents()
+            view = dialog.sidebar_scroll
+            button = dialog.btn_printer_props
+            combo = dialog.combo_printer
+            assert view.widget().width() <= view.viewport().width()
+            assert button.visibleRegion().contains(button.rect())
+            assert (button.y(), button.height()) == (combo.y(), combo.height())
+            QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+        assert opened == [name, name]
+    finally:
+        dialog.close()
+
+
+def test_long_translated_print_options_wrap_before_clipping_properties(printing_case, qapp, monkeypatch):
+    from app import i18n
+    from app.themes import current_font_scale, current_theme, theme_manager
+
+    workspace, store, *_ = printing_case
+    workspace.pages = workspace.pages[:1] * 1000
+    workspace.select_every_page()
+    previous = current_font_scale()
+    theme = current_theme().key
+    theme_manager().apply(theme, font_scale=120)
+    try:
+        for language in ('es', 'de', 'fr', 'ja'):
+            monkeypatch.setattr(i18n, '_language', language)
+            monkeypatch.setattr(i18n, '_catalogue', i18n._load(language))
+            dialog = PrintDialog(None, workspace, store)
+            try:
+                dialog.resize(880, 600)
+                dialog.advanced_toggle.setChecked(True)
+                dialog.show()
+                for mode in ('normal', 'booklet'):
+                    dialog.combo_layout.setCurrentIndex(dialog.combo_layout.findData(mode))
+                    qapp.processEvents()
+                    sidebar = dialog.sidebar_scroll
+                    assert sidebar.widget().width() <= sidebar.viewport().width(), (language, mode)
+                    props = dialog.btn_printer_props
+                    assert props.visibleRegion().boundingRect() == props.rect(), (language, mode)
+            finally:
+                dialog.close()
+                dialog.deleteLater()
+    finally:
+        theme_manager().apply(theme, font_scale=previous)
+
+
+def test_batch_print_printer_row_stays_aligned_and_full_name_is_available(qapp, monkeypatch):
+    from app.themes import current_theme, theme_manager
+
+    name = "HP LaserJet Enterprise MFP M528 (Floor 2)"
+    monkeypatch.setattr(QPrinterInfo, "availablePrinterNames", lambda: [name, "Canon iR-ADV C3530"])
+    monkeypatch.setattr(QPrinterInfo, "defaultPrinterName", lambda: name)
+    previous_theme = current_theme().key
+    theme_manager().apply("forest")
+    dialog = PrintDialog.for_files(None, [])
+    dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+    combo = dialog.combo_printer
+    properties = dialog.btn_printer_props
+    combo.setFixedWidth(170)
+    try:
+        dialog.show()
+        qapp.processEvents()
+        option = QStyleOptionComboBox()
+        combo.initStyleOption(option)
+        assert "\n" not in option.currentText and option.currentText.endswith("…")
+        field_rect, button_rect = combo.geometry(), properties.geometry()
+        assert (field_rect.top(), field_rect.height()) == (button_rect.top(), button_rect.height())
+        combo.setCurrentIndex(1)
+        qapp.processEvents()
+        assert combo.geometry() == field_rect and properties.geometry() == button_rect
+        combo.setCurrentIndex(0)
+        qapp.processEvents()
+
+        point = combo.rect().center()
+        qapp.sendEvent(combo, QHelpEvent(QEvent.Type.ToolTip, point, combo.mapToGlobal(point)))
+        assert name in QToolTip.text()
+        QToolTip.hideText()
+
+        QTest.mouseClick(combo, Qt.MouseButton.LeftButton, pos=combo.rect().center())
+        qapp.processEvents()
+        assert combo.view().isVisible()
+        labels = []
+        draw_text = QPainter.drawText
+
+        def capture_label(painter, *args):
+            if args and isinstance(args[-1], str):
+                labels.append(args[-1])
+            return draw_text(painter, *args)
+
+        with monkeypatch.context() as popup_paint:
+            popup_paint.setattr(QPainter, "drawText", capture_label)
+            combo.view().window().grab()
+        assert name in labels
+    finally:
+        combo.hidePopup()
+        dialog.close()
+        dialog.deleteLater()
+        qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        theme_manager().apply(previous_theme)

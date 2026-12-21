@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import math
-import tempfile
 import threading
 from collections import Counter, OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -11,8 +10,12 @@ from uuid import uuid4
 
 from PyQt6.QtGui import QImage
 
+from app.i18n import tr
 from app.workspace import PageRef
-from app.output import check_cancel, commit_file, OperationCancelled, cancellable_lock
+from app.output import (
+    OperationCancelled, OutputPermissionError, cancellable_lock, check_cancel, commit_file,
+    output_mkstemp, require_writable_directory,
+)
 from app.startup import mark
 
 
@@ -36,6 +39,20 @@ class NeedPassword(PdfError):
     pass
 
 
+class PdfRecoveryError(PdfError):
+    """Recovery cannot safely finish by choosing a different destination."""
+
+
+def _recovery_error(detail):
+    return PdfRecoveryError(f"保存时检测到 PDF 内部索引有错误。{detail}为避免丢失内容，已停止保存。")
+
+
+class _RepairDuringSave(PdfError):
+    def __init__(self, expected):
+        super().__init__("写入时触发了 PDF 索引修复。")
+        self.expected = expected
+
+
 class WriteNeedsConfirmation(PdfError):
     def __init__(self, message: str, kind: str) -> None:
         super().__init__(message)
@@ -52,9 +69,11 @@ class WriteOptions:
     compression_dpi: int = 300
     compression_quality: int = 92
     compression_grayscale: bool = False
-    editable_copy: bool = False
     page_numbers: "PageNumberOptions | None" = None
     outline: tuple | None = None
+    allow_tag_loss: bool = False
+    compression_target_bytes: int = 0
+    compression_lossless_checked: bool = False
 
 
 # Colour/grayscale images only; keep monochrome scans at their original resolution.
@@ -112,6 +131,17 @@ _PIXEL_FORMATS = {
 }
 
 
+_PIL_IMAGE = None
+
+
+def _pil_image():
+    global _PIL_IMAGE
+    if _PIL_IMAGE is None:
+        from PIL import Image
+        _PIL_IMAGE = Image
+    return _PIL_IMAGE
+
+
 def _to_qimage(pix: pymupdf.Pixmap) -> QImage:
     """把 pixmap 直接映射成 QImage，省掉一次 PNG 编解码（约占渲染耗时 90%）。"""
     import pymupdf
@@ -125,13 +155,33 @@ def _to_qimage(pix: pymupdf.Pixmap) -> QImage:
         QImage.Format.Format_RGB32)
 
 
+def _display_without_annotations(page, xrefs):
+    # Keep the draft intact while Qt draws the selected artwork separately.
+    import pymupdf as p
+    m = p.mupdf
+    display = p.DisplayList(m.fz_bound_page(page.this))
+    device = m.fz_new_list_device(display.this)
+    matrix = m.fz_make_matrix(1, 0, 0, 1, 0, 0)
+    cookie = m.FzCookie()
+    m.fz_run_page_contents(page.this, device, matrix, cookie)
+    annot = m.pdf_first_annot(m.pdf_page_from_fz_page(page.this))
+    while annot.m_internal:
+        if m.pdf_to_num(m.pdf_annot_obj(annot)) not in xrefs:
+            m.pdf_run_annot(annot, device, matrix, cookie)
+        annot = m.pdf_next_annot(annot)
+    m.fz_run_page_widgets(page.this, device, matrix, cookie)
+    m.fz_close_device(device)
+    return display
+
+
 class _Source:
     """一个已打开的源文档。MuPDF 非线程安全，故每个文档单独加锁。"""
 
     __slots__ = ("path", "doc", "lock", "sizes", "rotations", "closed", "data",
                  "password", "safety", "disk_stamp", "label_rules", "label_starts",
                  "preview_doc", "preview_fonts", "import_warnings", "needs_encryption_choice",
-                 "lost_structures", "safety_scan", "preview_revision", "geometry_limitations", "requires_copy")
+                 "lost_structures", "safety_scan", "preview_revision", "geometry_limitations", "requires_copy",
+                 "attachment_group")
 
     def __init__(self, path: str, doc: pymupdf.Document, data: bytes, password,
                   authentication: int, disk_stamp, progress_callback=None, *, defer_safety=False) -> None:
@@ -149,6 +199,7 @@ class _Source:
         self.disk_stamp = disk_stamp
         self.needs_encryption_choice = False
         self.lost_structures = ()
+        self.attachment_group = object()
         self.requires_copy = False
         if progress_callback:
             progress_callback(0, 0, "正在检查签名与文档结构")
@@ -241,6 +292,7 @@ class PdfStore:
         self._text_cache = None
         self._text_cache_bytes = 0
         self._annotation_cache = OrderedDict()
+        self._note_markers = OrderedDict()
         self._annotation_lock = threading.Lock()
         self._active_render_key = None
 
@@ -250,10 +302,22 @@ class PdfStore:
             raise PdfError("源文档已关闭")
         return src
 
+    def has_external_change(self, path: str) -> bool:
+        key = _path_key(path)
+        sources = [source for source in self._sources.values() if _path_key(source.path) == key]
+        expected = self._written_stamps.get(key, sources[-1].disk_stamp if sources else None)
+        if expected is None:
+            return False
+        try:
+            return _file_stamp(path) != expected
+        except OSError:
+            return True
+
     def close_all(self) -> None:
         self._clear_edit_caches()
         with self._annotation_lock:
             self._annotation_cache.clear()
+            self._note_markers.clear()
         sources = list(self._sources.values())
         self._sources.clear()
         self._written_stamps.clear()
@@ -276,9 +340,10 @@ class PdfStore:
             if workspace is not None:
                 workspace.cleanup()
         with self._annotation_lock:
-            for key in list(self._annotation_cache):
-                if key[0].split(":edit:", 1)[0] not in keep:
-                    self._annotation_cache.pop(key)
+            for cache in (self._annotation_cache, self._note_markers):
+                for key in list(cache):
+                    if key[0].split(":edit:", 1)[0] not in keep:
+                        cache.pop(key)
 
     def _register(self, path: str, doc: pymupdf.Document, data: bytes, password,
                   authentication, disk_stamp, progress_callback=None, *, defer_safety=False) -> str:
@@ -343,7 +408,14 @@ class PdfStore:
                 from app.imaging import IMAGE_SUFFIXES, image_pdf_data
                 is_image = path.lower().endswith(IMAGE_SUFFIXES)
                 if is_image:
-                    data = image_pdf_data([path], progress_callback, cancel)
+                    try:
+                        data = image_pdf_data([path], progress_callback, cancel)
+                    except (OperationCancelled, PdfError):
+                        raise
+                    except Exception as exc:
+                        # Qt slots must receive a handled import error, not an
+                        # uncaught exception from the image/PDF encoder.
+                        raise PdfError(tr('无法导入图片 {name}：{error}', name=os.path.basename(path), error=str(exc))) from exc
                 else:
                     with open(path, "rb") as fh:
                         data = fh.read()
@@ -411,23 +483,83 @@ class PdfStore:
             return (rect.height, rect.width)
         return (rect.width, rect.height)
 
-    def split_page(self, ref: PageRef, direction: str, cuts: tuple[float, ...], *, fit_a4=False):
-        """Create vector-preserving split pages in memory; the original source stays untouched."""
+    def split_page(self, ref: PageRef, direction: str, cuts: tuple[float, ...], *, fit_a4=False,
+                   target_size: tuple[float, float] | None = None, auto_orient=False):
+        from app.pagegeometry import SplitGrid
+
+        if direction not in ("vertical", "horizontal") or len(cuts) not in (1, 2):
+            raise ValueError(tr('请至少分成两页。'))
+        grid = SplitGrid(x=cuts) if direction == "vertical" else SplitGrid(y=cuts)
+        return self.split_grid(ref, grid, fit_a4=fit_a4, target_size=target_size, auto_orient=auto_orient)
+
+    def split_grid(self, ref, grid, *, fit_a4=False, target_size=None, auto_orient=False, cancel=None):
+        if fit_a4 and target_size is None:
+            import pymupdf as p
+            target_size, auto_orient = p.paper_size("a4"), True
+        return self.split_grids([ref], {0: grid}, target_size=target_size,
+                                auto_orient=auto_orient, cancel=cancel)[0]
+
+    def split_grids(self, pages, plan, *, target_size=None, auto_orient=False, progress=None, cancel=None):
+        """Build one derived document per source, indexed by original workspace row."""
         import pymupdf as p
         from app.pdfstructure import copy_document_properties
 
-        self.require_operation([ref], "modify")
-        self.require_operation([ref], "copy")
-        stops = (0.0, *cuts, 1.0)
-        if (direction not in ("vertical", "horizontal") or len(cuts) not in (1, 2)
-                or any(not math.isfinite(v) for v in cuts)
-                or any(b - a < .05 - 1e-9 for a, b in zip(stops, stops[1:]))):
-            raise ValueError("分割位置无效，每一部分至少保留页面的 5%。")
-        origin = self._source(ref.source_id)
+        check_cancel(cancel)
+        if target_size is not None and (len(target_size) != 2 or any(
+                not math.isfinite(v) or not 10 <= v <= 14400 for v in target_size)):
+            raise ValueError("分割后的页面宽高须为 3.53～5080 mm。")
+        groups = {}
+        for row in plan:
+            groups.setdefault(pages[row].source_id, []).append(row)
+        changes = {}
+        done = 0
+        for source_id, rows in groups.items():
+            check_cancel(cancel)
+            origin = self._source(source_id)
+            refs = [pages[row] for row in rows]
+            self.require_operation(refs, "modify")
+            self.require_operation(refs, "copy")
+            offsets = {}
+            with p.open() as result:
+                with cancellable_lock(self._native_lock, cancel), cancellable_lock(origin.lock, cancel):
+                    copy_document_properties(result, {source_id: origin.doc_locked()}, [])
+                for row in rows:
+                    check_cancel(cancel)
+                    if progress:
+                        progress(done, len(plan), tr('第 {p0} 页 · {p1}', p0=row + 1, p1=f'{done + 1} / {len(plan)}'))
+                    try:
+                        offsets[row] = result.page_count
+                        data = self._split_sheet(pages[row], plan[row], target_size, auto_orient, cancel)
+                        with p.open(stream=data, filetype='pdf') as sheet:
+                            result.insert_pdf(sheet, links=False, annots=False, widgets=False)
+                    except (ValueError, PdfError, RuntimeError, OSError) as exc:
+                        raise ValueError(tr('第 {p0} 页：{p1}', p0=row + 1, p1=str(exc))) from exc
+                    done += 1
+                check_cancel(cancel)
+                data = result.tobytes(garbage=1, deflate=True)
+            check_cancel(cancel)
+            doc = p.open(stream=data, filetype='pdf')
+            try:
+                sid = self._register(origin.path, doc, data, origin.password, 0, origin.disk_stamp)
+            except Exception:
+                doc.close()
+                raise
+            derived = self._source(sid)
+            derived.attachment_group = origin.attachment_group
+            derived.needs_encryption_choice = origin.safety.encrypted or origin.needs_encryption_choice
+            derived.requires_copy = origin.requires_copy or origin.safety.signature == 'present'
+            derived.lost_structures = tuple(dict.fromkeys(
+                (*origin.lost_structures, *origin.safety.special_structures)))
+            for row, offset in offsets.items():
+                changes[row] = [PageRef(sid, pages[row].source_path, offset + i) for i in range(plan[row].count)]
+        check_cancel(cancel)
+        return changes
+
+    def _split_sheet(self, ref, grid, target_size, auto_orient, cancel):
+        """Deduplicate repeated images within one sheet before accumulating the batch."""
+        import pymupdf as p
         with p.open() as source, p.open() as normalized, p.open() as result:
-            with origin.lock:
-                copy_document_properties(result, {ref.source_id: origin.doc_locked()}, [])
-            with self._render_page(ref) as page:
+            with self._render_page(ref, cancel) as page:
                 source.insert_pdf(page.parent, from_page=page.number, to_page=page.number,
                                   links=False, annots=True, widgets=True)
                 rotation = (page.rotation + ref.rotation) % 360
@@ -439,34 +571,22 @@ class PdfStore:
             # Import the visible CropBox without changing its origin or extent.
             if source[0].get_contents():
                 visible.show_pdf_page(visible.rect, source, 0, rotate=-rotation)
-            for start, end in zip(stops, stops[1:]):
-                clip = (p.Rect(start * width, 0, end * width, height) if direction == "vertical"
-                        else p.Rect(0, start * height, width, end * height))
+            for left, top, right, bottom in grid.cells():
+                check_cancel(cancel)
+                clip = p.Rect(left * width, top * height, right * width, bottom * height)
                 with p.open() as cropped:
                     cropped.insert_pdf(normalized, from_page=0, to_page=0, links=False,
                                        annots=False, widgets=False)
                     cropped[0].clip_to_rect(clip)
                     page_width, page_height = clip.width, clip.height
-                    if fit_a4:
-                        short, long = p.paper_size("a4")
-                        page_width, page_height = ((long, short) if clip.width > clip.height
-                                                   else (short, long))
+                    if target_size is not None:
+                        page_width, page_height = target_size
+                        if auto_orient and (page_width > page_height) != (clip.width > clip.height):
+                            page_width, page_height = page_height, page_width
                     target = result.new_page(width=page_width, height=page_height)
                     target.show_pdf_page(target.rect, cropped, 0, clip=clip)
-            data = result.tobytes(garbage=4, deflate=True)
-        doc = p.open(stream=data, filetype="pdf")
-        try:
-            # Derived bytes remain in memory; retain the real origin's overwrite guard.
-            sid = self._register(origin.path, doc, data, origin.password, 0, origin.disk_stamp)
-            self._source(sid).needs_encryption_choice = (
-                origin.safety.encrypted or origin.needs_encryption_choice)
-            self._source(sid).requires_copy = origin.requires_copy
-            self._source(sid).lost_structures = tuple(dict.fromkeys(
-                (*origin.lost_structures, *origin.safety.special_structures)))
-        except Exception:
-            doc.close()
-            raise
-        return [PageRef(sid, ref.source_path, i) for i in range(len(stops) - 1)]
+            check_cancel(cancel)
+            return result.tobytes(garbage=4, deflate=True)
 
     def source_rotation(self, ref: PageRef) -> int:
         """页面在源文件里自带的 /Rotate（0/90/180/270）。同样只查表，UI 线程可放心调用。"""
@@ -510,7 +630,7 @@ class PdfStore:
             if safety.signature == 'pending':
                 if operation not in ('copy', 'print'):
                     return safety.read_only_reason
-            elif operation not in ("print", "editable_copy", "raster_copy") and safety.signature != "none":
+            elif safety.signature == 'unknown' and operation not in ('print', 'editable_copy', 'raster_copy'):
                 return safety.read_only_reason
             if operation == "decrypt" and safety.needs_owner_for_decryption:
                 return "解除打印、复制等权限限制需要管理密码。"
@@ -519,23 +639,131 @@ class PdfStore:
                     return "只有已识别的签名文件可以制作可编辑副本；无法判断的签名结构继续只读保护。"
                 if not safety.allows(pymupdf.PDF_PERM_MODIFY) or not safety.allows(pymupdf.PDF_PERM_COPY):
                     return "当前密码不允许修改或导出内容，不能制作可编辑副本。"
-            if operation == "modify" and safety.read_only_reason:
+            if operation in ("modify", "merge") and safety.read_only_reason:
                 return safety.read_only_reason
             permission = {"print": pymupdf.PDF_PERM_PRINT, "copy": pymupdf.PDF_PERM_COPY,
+                          "merge": pymupdf.PDF_PERM_COPY,
                           "raster_copy": pymupdf.PDF_PERM_COPY,
                           "annotate": pymupdf.PDF_PERM_ANNOTATE, "content_edit": pymupdf.PDF_PERM_MODIFY,
                           "outline": pymupdf.PDF_PERM_MODIFY}.get(operation)
             if permission is not None and not safety.allows(permission):
                 return {"print": "当前密码不允许打印。", "copy": "当前密码不允许导出内容。",
+                        "merge": "当前密码不允许导出内容。",
                         "raster_copy": "当前密码不允许导出影像副本，请使用管理密码重新打开。",
                         "annotate": "当前密码不允许添加或修改批注。", "content_edit": "当前密码不允许修改页面内容。",
                         "outline": "当前密码不允许修改大纲。"}[operation]
         return ""
 
+    def has_signed_pages(self, pages: list[PageRef]) -> bool:
+        return any(
+            self._source(sid).safety.signature == 'present' for sid in {page.source_id for page in pages})
+
+    def require_signature_copy_target(self, dest, *, signed_pages, operation):
+        if self.is_source_destination(dest, signed_only=True) or (
+                signed_pages and operation in ('merge', 'editable_copy') and self.is_source_destination(dest)):
+            raise PdfError('签名文件只能另存副本，不能覆盖来源文件。')
+
     def require_operation(self, pages: list[PageRef], operation: str) -> None:
         reason = self.operation_reason(pages, operation)
         if reason:
             raise PdfError(reason)
+
+    def list_attachments(self, pages, progress=None, cancel=None):
+        from app.i18n import tr
+        from app.pdfattachments import PdfAttachment, attachment_name, file_attachment_annotations
+
+        items = []
+        visited = set()
+        title = tr('正在查找附件…')
+        for number, ref in enumerate(pages, 1):
+            with cancellable_lock(self._native_lock, cancel):
+                source = self._source(ref.source_id)
+                with cancellable_lock(source.lock, cancel):
+                    document = source.doc_locked()
+                    if source.attachment_group not in visited:
+                        visited.add(source.attachment_group)
+                        for index in range(document.embfile_count()):
+                            check_cancel(cancel)
+                            items.append(PdfAttachment(ref, index, attachment_name(document.embfile_info(index))))
+                    has_annotations = document.xref_get_key(document.page_xref(ref.source_page), 'Annots')[0] != 'null'
+                    if has_annotations and not ref.edits:
+                        page = document.load_page(ref.source_page)
+                        items.extend(PdfAttachment(ref, key, attachment_name(annot.file_info), number)
+                                     for key, annot in file_attachment_annotations(page))
+                if has_annotations and ref.edits:
+                    with self._render_page_locked(ref, cancel) as page:
+                        items.extend(PdfAttachment(ref, key, attachment_name(annot.file_info), number)
+                                     for key, annot in file_attachment_annotations(page))
+            if progress and (number % 16 == 0 or number == len(pages)):
+                progress(number, len(pages), title)
+        return items
+
+    def read_attachment(self, ref, key, cancel=None):
+        from app.i18n import tr
+        from app.pdfattachments import attachment_name, file_attachment_annotations
+
+        self.require_operation([ref], 'copy')
+        with cancellable_lock(self._native_lock, cancel):
+            if isinstance(key, int):
+                source = self._source(ref.source_id)
+                with cancellable_lock(source.lock, cancel):
+                    document = source.doc_locked()
+                    return attachment_name(document.embfile_info(key)), document.embfile_get(key)
+            with self._render_page_locked(ref, cancel) as page:
+                for identifier, annot in file_attachment_annotations(page):
+                    if identifier == key:
+                        return attachment_name(annot.file_info), annot.get_file()
+        raise PdfError(tr('找不到此附件。'))
+
+    def read_linked_pdf(self, ref, link, pages, cancel=None):
+        from app.i18n import tr
+        from app.pdfattachments import catalogue_link_attachment, page_attachment_reference
+        import pymupdf
+
+        self.require_operation([ref], 'copy')
+        with cancellable_lock(self._native_lock, cancel):
+            source = self._source(ref.source_id)
+            with cancellable_lock(source.lock, cancel):
+                document = source.doc_locked()
+                try:
+                    if isinstance(link.attachment, int):
+                        result = catalogue_link_attachment(document, link.attachment)
+                        if result is not None:
+                            return result
+                        match = None
+                    else:
+                        match = page_attachment_reference(document, *link.attachment)
+                except (pymupdf.mupdf.FzErrorBase, ValueError, RuntimeError):
+                    match = None
+            if match is not None:
+                number, key = match
+                candidates = [page for page in pages
+                              if page.source_id == ref.source_id and page.source_page == number]
+                if candidates:
+                    target = next((page for page in candidates if page.copy_group == ref.copy_group), candidates[0])
+                    return self.read_attachment(target, key, cancel)
+        raise PdfError(tr('找不到此附件。'))
+
+    def named_link_destination(self, ref, name):
+        from app.pdfattachments import named_pdf_destination
+
+        source = self._source(ref.source_id)
+        with self._native_lock, source.lock:
+            return named_pdf_destination(source.doc_locked(), name)
+
+    def own_temporary_source(self, ref, workspace):
+        self._source(ref.source_id).requires_copy = True
+        self._owned_workspaces[ref.source_id] = workspace
+
+    def is_temporary_source(self, path):
+        if not path:
+            return False
+        key = _path_key(path)
+        for sid in tuple(self._owned_workspaces):
+            source = self._sources.get(sid)
+            if source is not None and _path_key(source.path) == key:
+                return True
+        return False
 
     def protection_reports(self, pages, progress=None, cancel=None):
         from pathlib import Path
@@ -556,9 +784,12 @@ class PdfStore:
                                             for page in pages)))
         return reports
 
-    def is_source_destination(self, dest: str) -> bool:
+    def is_source_destination(self, dest: str, *, signed_only=False) -> bool:
+        target_key = _path_key(dest)
         for source in self._sources.values():
-            if _path_key(source.path) == _path_key(dest):
+            if signed_only and source.safety.signature != 'present':
+                continue
+            if _path_key(source.path) == target_key:
                 return True
             try:
                 if os.path.samefile(source.path, dest):
@@ -576,6 +807,9 @@ class PdfStore:
             raise PdfError(f"无法检查目标文件，请另存新文件：{exc}") from exc
 
     def _inspect_destination(self, dest):
+        from app.storage import check_attachment_output_destination
+
+        check_attachment_output_destination(dest)
         if os.fspath(dest).lower().endswith('.ofd'):
             raise PdfError('OFD 原文件受保护，请另存为 PDF。')
         for source in self._sources.values():
@@ -633,11 +867,16 @@ class PdfStore:
                 item for item in special if item not in ("可选内容图层", "无障碍标签结构") and not unchanged)
             risky = tuple(dict.fromkeys((*source.lost_structures, *risky)))
             if risky:
-                if not options.allow_structure_loss:
+                tags_only = set(risky) == {'无障碍标签结构'}
+                if not options.allow_structure_loss and not (tags_only and options.allow_tag_loss):
+                    if tags_only:
+                        raise WriteNeedsConfirmation(
+                            '合并后，供屏幕阅读器使用的标题、段落和阅读顺序信息可能无法完整保留。', 'accessibility')
                     raise WriteNeedsConfirmation(
                         "当前页面重组无法保证以下信息完整保留：\n" + "、".join(risky) +
                         "\n原文件不会覆盖。可明确确认后另存副本。", "structure")
-                warnings.append(f"来源 {ordinal} 的特殊结构需在副本中核对：{'、'.join(risky)}。")
+                warnings.append(f'来源 {ordinal} 的辅助阅读信息可能未保留。' if tags_only else
+                                f"来源 {ordinal} 的特殊结构需在副本中核对：{'、'.join(risky)}。")
         if (options.preserve_encryption and not options.encryption
                 and (any(s.needs_encryption_choice for s in sources.values())
                      or not preserve_structure and any(s.safety.encrypted for s in sources.values()))):
@@ -645,11 +884,42 @@ class PdfStore:
                                          "请明确选择新的输出密码，或选择不加密。", "encryption")
         return numbers, preserve_structure, warnings
 
-    def _assemble(self, pages, sources, options, progress_callback):
+    def _repair_source_pages(self, doc, cancel):
+        originals = []
+        was_repaired = doc.is_repaired
+        for number in range(doc.page_count):
+            check_cancel(cancel)
+            try:
+                xref = doc.page_xref(number)
+                definition = doc.xref_object(xref, compressed=True, ascii=True)
+            except Exception as exc:
+                raise _recovery_error(f"修复前无法读取第 {number + 1} 页的页面信息。") from exc
+            if not definition.startswith('<<') or (doc.is_repaired and not was_repaired):
+                raise _recovery_error(f"修复前无法确认第 {number + 1} 页的页面信息。")
+            originals.append((xref, definition))
+        try:
+            doc.repair()
+        except Exception as exc:
+            raise _recovery_error("PDF 引擎未能重建内部索引。") from exc
+        if doc.page_count != len(originals):
+            raise _recovery_error(f"修复使页数从 {len(originals)} 页变为 {doc.page_count} 页。")
+        # The rebuilt index can pick an older definition of the same page object.
+        for number, (xref, definition) in enumerate(originals):
+            check_cancel(cancel)
+            if doc.page_xref(number) != xref:
+                raise _recovery_error(f"修复后第 {number + 1} 页与原来的页面对应不上。")
+            try:
+                if doc.xref_object(xref, compressed=True, ascii=True) != definition:
+                    doc.update_object(xref, definition)
+            except Exception as exc:
+                raise _recovery_error(f"无法恢复第 {number + 1} 页原有的页面信息。") from exc
+
+    def _assemble(self, pages, sources, options, progress_callback, *, recover=False, cancel=None):
         import pymupdf
+        from app.pdfattachments import select_pages_preserving_attachments, stabilize_page_attachment_links
         from app.pdfstructure import (
             capture_navigation, copy_document_properties, namespace_form_fields,
-            page_object_signature, restore_navigation,
+            inspect_safety, page_object_signature, restore_navigation,
         )
         documents = {}
         copy_documents = {}
@@ -658,12 +928,33 @@ class PdfStore:
         numbers, preserve_structure, warnings = self._output_layout(pages, sources, options)
         single = len(sources) == 1
         sid = next(iter(sources))
-        try:
-            for source_id, source in sources.items():
-                doc = pymupdf.open(stream=source.data, filetype="pdf")
-                documents[source_id] = doc
+
+        def open_source(source):
+            doc = pymupdf.open(stream=source.data, filetype="pdf")
+            try:
                 if doc.is_encrypted and doc.authenticate(source.password or "") <= 0:
                     raise PdfError("无法读取源文档的加密信息")
+                if recover:
+                    self._repair_source_pages(doc, cancel)
+                    auth = doc.authenticate(source.password or "") if source.safety.encrypted else 0
+                    if doc.page_count != len(source.sizes):
+                        raise _recovery_error(f"修复后可读取 {doc.page_count} 页，当前文档有 {len(source.sizes)} 页。")
+                    repaired_safety = inspect_safety(doc, auth)
+                    if repaired_safety.signature != source.safety.signature:
+                        raise _recovery_error("修复后文档的数字签名状态发生变化。")
+                    if repaired_safety.special_structures != source.safety.special_structures:
+                        structures = set(repaired_safety.special_structures) ^ set(source.safety.special_structures)
+                        raise _recovery_error(f"修复后以下文档设置发生变化。{'、'.join(sorted(structures))}。")
+                    if repaired_safety != source.safety:
+                        raise _recovery_error("修复后文档的加密或权限设置发生变化。")
+                return doc
+            except Exception:
+                doc.close()
+                raise
+
+        try:
+            for source_id, source in sources.items():
+                documents[source_id] = open_source(source)
             if (preserve_structure and documents[sid].is_form_pdf
                     and (numbers[sid] != list(range(len(sources[sid].sizes)))
                          or len({ref.copy_group for ref in pages}) > 1)):
@@ -691,16 +982,15 @@ class PdfStore:
                         groups.setdefault((ref.source_id, ref.copy_group), []).append(ref.source_page)
                 for ordinal, (key, selected) in enumerate(groups.items(), len(documents) + 1):
                     source = sources[key[0]]
-                    doc = pymupdf.open(stream=source.data, filetype="pdf")
+                    doc = open_source(source)
                     copy_documents[key] = doc
-                    if doc.is_encrypted and doc.authenticate(source.password or "") <= 0:
-                        raise PdfError("无法读取复制页面的信息")
                     namespace_form_fields(doc, used_fields, ordinal, selected)
                     copy_signatures[key] = {number: page_object_signature(doc[number]) for number in set(selected)}
+            attachment_names = None
             if preserve_structure:
                 out = documents.pop(sid)
                 if numbers[sid] != list(range(out.page_count)):
-                    out.select(numbers[sid])
+                    select_pages_preserving_attachments(out, numbers[sid])
                 for index, ref in enumerate(pages):
                     out[index].set_rotation((sources[sid].page_rotation(ref.source_page) + ref.rotation) % 360)
                     if progress_callback:
@@ -728,7 +1018,7 @@ class PdfStore:
                                        final=int(key in form_data or remaining[key] == 0))
                     if progress_callback:
                         progress_callback(index + 1, len(pages), "正在组装 PDF 并保留页面对象")
-                copy_document_properties(out, documents, warnings,
+                attachment_names = copy_document_properties(out, documents, warnings,
                     source_paths={sid: _path_key(source.path) for sid, source in sources.items()})
             for index, ref in enumerate(pages):
                 expected = copy_signatures.get((ref.source_id, ref.copy_group),
@@ -737,7 +1027,10 @@ class PdfStore:
                     raise PdfError(f"第 {index + 1} 页的批注或表单未完整保留，已停止写入，原文件未改动。")
             # 全页原序的单一来源保留原始跳转定义；重排、抽取及合并才重新映射。
             if not preserve_structure or numbers[sid] != list(range(len(sources[sid].sizes))):
-                restore_navigation(out, pages, snapshots, warnings, merged=not single)
+                restore_navigation(out, pages, snapshots, warnings, merged=not single, attachment_names=attachment_names)
+            elif any(ref.edits for ref in pages):
+                stabilize_page_attachment_links(out, (link for links in snapshots[sid]['embedded_links'].values()
+                                                       for link in links))
             password = sources[sid].password if preserve_structure and options.preserve_encryption else None
             keep_encryption = preserve_structure and options.preserve_encryption
             return out, password, keep_encryption, warnings
@@ -771,16 +1064,43 @@ class PdfStore:
         return self.cached_annotations(ref)
 
     def render_preview(self, ref, width):
-        return self.render_qimage(ref, width, prepare_annotations=False)
+        """阅读预览渲染：低倍率（如整页显示/大幅面图纸）采用 2× 或 1.5× 超采样 + Lanczos 缩小，提升小字、细线与扫描件清晰度。"""
+        target_w = max(int(width), 1)
+        base_w, base_h = self.page_size(ref)
+        zoom = target_w / (base_w or 1)
+        target_h = max(1, round(base_h * zoom))
+        supersample_factor = 1.0
+        if zoom < 1.5 and target_w >= 200:
+            if target_w * target_h * 4 <= 8_000_000:
+                supersample_factor = 2.0
+            elif target_w * target_h * 2.25 <= 16_000_000:
+                supersample_factor = 1.5
+        render_w = max(target_w + 1, round(target_w * supersample_factor)) if supersample_factor > 1.0 else target_w
+        image = self.render_qimage(ref, render_w, prepare_annotations=False, reader=True)
+        if supersample_factor > 1.0 and image.width() > target_w and image.height() > target_h:
+            pil_image = _pil_image()
+            rgb = image.convertToFormat(QImage.Format.Format_RGB888)
+            raw_in = bytes(rgb.constBits().asstring(rgb.bytesPerLine() * rgb.height()))
+            source = pil_image.frombytes("RGB", (rgb.width(), rgb.height()), raw_in, "raw", "RGB", rgb.bytesPerLine(), 1)
+            down = source.resize((target_w, target_h), pil_image.Resampling.LANCZOS)
+            raw_out = down.tobytes("raw", "RGB")
+            image = QImage(raw_out, target_w, target_h, target_w * 3, QImage.Format.Format_RGB888).convertToFormat(
+                QImage.Format.Format_RGB32
+            )
+        return image
 
-    def render_qimage(self, ref: PageRef, width: int, *, prepare_annotations=True) -> QImage:
+    @staticmethod
+    def _page_matrix(page, rotation, width):
         import pymupdf
+        base = page.rect.height if rotation % 180 else page.rect.width
+        zoom = max(int(width), 1) / (base or 1)
+        return pymupdf.Matrix(zoom, zoom).prerotate(rotation)
+
+    def render_qimage(self, ref: PageRef, width: int, *, prepare_annotations=True, reader=False) -> QImage:
         with self._render_page(ref) as page:
-            rect = page.rect
-            base = rect.height if ref.rotation % 180 else rect.width
-            zoom = max(int(width), 1) / (base or 1)
-            matrix = pymupdf.Matrix(zoom, zoom).prerotate(ref.rotation)
-            pix = self._display_for_page(ref, page).get_pixmap(matrix=matrix, alpha=False)
+            matrix = self._page_matrix(page, ref.rotation, width)
+            display = self._reader_display_for_page(ref, page) if reader else self._display_for_page(ref, page)
+            pix = display.get_pixmap(matrix=matrix, alpha=False)
             try:
                 if prepare_annotations:
                     self._cache_annotations(ref, page)
@@ -800,11 +1120,57 @@ class PdfStore:
             self._display_list = page.get_displaylist(annots=True)
         return self._display_list
 
+    def _reader_display_for_page(self, ref, page):
+        from app.pdfedits import iter_annotations, note_marker_color
+        import pymupdf as p
+        active = self._active_render_key is None or ref.render_key == self._active_render_key
+        if active:
+            self._select_page_cache(ref)
+            if self._reader_display_list is not None:
+                return self._reader_display_list
+        notes = []
+        xrefs = set()
+        note_kind = p.PDF_ANNOT_TEXT
+        if any(kind == note_kind for _, kind, _ in page.annot_xrefs()):
+            extra = p.Matrix(1, 1).prerotate(ref.rotation)
+            bounds = page.rect * extra
+            matrix = page.rotation_matrix * extra * p.Matrix(1, 0, 0, 1, -bounds.x0, -bounds.y0)
+            for annot in iter_annotations(page):
+                if annot.type[0] != note_kind:
+                    continue
+                color = note_marker_color(annot)
+                if color:
+                    rect = annot.rect
+                    if not rect.is_empty:
+                        xrefs.add(annot.xref)
+                        notes.append((tuple(rect * matrix), color))
+        display = _display_without_annotations(page, xrefs) if xrefs else self._display_for_page(ref, page)
+        if notes:
+            with self._annotation_lock:
+                self._cache_note_markers(ref.render_key, tuple(notes))
+        if active:
+            self._reader_display_list = display
+        return display
+
+    def _cache_note_markers(self, key, markers):
+        self._note_markers[key] = markers
+        self._note_markers.move_to_end(key)
+        if len(self._note_markers) > 128:
+            self._note_markers.popitem(last=False)
+
+    def cached_note_markers(self, ref):
+        with self._annotation_lock:
+            if ref.render_key in self._note_markers:
+                self._note_markers.move_to_end(ref.render_key)
+                return self._note_markers[ref.render_key]
+            return self._annotation_cache.get(ref.render_key, {}).get('note_rects', ())
+
     def _select_page_cache(self, ref):
         key = (ref.render_key, getattr(self._source(ref.source_id), 'preview_revision', 0))
         if getattr(self, '_display_key', None) != key:
             self._display_key = key
             self._display_list = None
+            self._reader_display_list = None
             self._textpages = OrderedDict()
 
     def _textpage_for_page(self, ref, page, flags):
@@ -825,6 +1191,7 @@ class PdfStore:
         return text
 
     def _cache_annotations(self, ref, page):
+        from app.pdfattachments import embedded_pdf_links
         from app.pdfedits import annotation_summary
         from app.pdfstructure import _destination, page_pdf_matrix
         import pymupdf
@@ -840,9 +1207,14 @@ class PdfStore:
                        for word in self._textpage_for_page(ref, page, pymupdf.TEXTFLAGS_WORDS).extractWORDS()
                       if str(word[4]).strip())
         annotations = annotation_summary(page)
+        source_matrix = page_pdf_matrix(page) * extra
+        draft = page.parent is self._draft
         links = []
+        if not draft:
+            links.extend({'embedded_pdf': target, 'from': tuple(rect * source_matrix)}
+                         for rect, target in embedded_pdf_links(page))
         for link in page.get_links():
-            destination = self._draft_link_targets.get(link.get('uri')) if page.parent is self._draft else None
+            destination = self._draft_link_targets.get(link.get('uri')) if draft else None
             if destination is None:
                 try:
                     destination = _destination(page.parent, link)
@@ -853,13 +1225,15 @@ class PdfStore:
             if isinstance(item.get('to'), pymupdf.Point):
                 item['to'] = tuple(item['to'])
             links.append(item)
-        source_matrix = page_pdf_matrix(page) * extra
-        if page.parent is self._draft:
+        if draft:
             source_matrix = self._draft_transform * source_matrix
         summary = dict(annotations=annotations, text_boxes=boxes, matrix=tuple(matrix),
                        links=tuple(links), source_pdf_matrix=tuple(source_matrix),
-                       note_rects=tuple(tuple(pymupdf.Rect(item['rect']) * matrix)
-                           for item in annotations if item['kind'] == 0 and not item['image_settings']))
+                       file_attachments=tuple(dict(attachment_id=item['id'],
+                           **{'from': tuple(pymupdf.Rect(item['rect']) * matrix)})
+                           for item in annotations if item.get('attachment_visible')),
+                       note_rects=tuple((tuple(pymupdf.Rect(item['rect']) * matrix), item['note_marker_color'])
+                           for item in annotations if item.get('note_marker_color')))
         with self._annotation_lock:
             self._annotation_cache[ref.render_key] = summary
             while len(self._annotation_cache) > 128:
@@ -873,15 +1247,15 @@ class PdfStore:
                 self._annotation_cache.move_to_end(ref.render_key)
             return hit
 
-    def image_editor_preview(self, ref, identifier, width):
+    def image_editor_preview(self, ref, identifier, width, *, background=None):
         """Prepare a bounded source preview and a backdrop once per selection."""
         import pymupdf as p
         from PyQt6.QtCore import Qt
+        from app.pdfedits import identified_annotations
         from app.pdfimages import IMAGE_SOURCE, MAX_IMAGE_PIXELS, image_settings
-        from app.workspace import PageEdit
         self.require_operation([ref], 'content_edit')
         with self._render_page(ref) as page:
-            annot = next((a for a in (page.annots() or ()) if a.info.get('id') == identifier), None)
+            annot = next((a for token, a in identified_annotations(page) if token == identifier), None)
             if annot is None or image_settings(page, annot) is None:
                 raise PdfError('要编辑的图片已不存在。')
             source = int(page.parent.xref_get_key(annot.xref, IMAGE_SOURCE)[1].split()[0])
@@ -900,18 +1274,67 @@ class PdfStore:
             fmt = QImage.Format.Format_RGBA8888_Premultiplied if pix.alpha else QImage.Format.Format_RGB888
             image = QImage(pix.samples_mv, pix.width, pix.height, pix.stride, fmt).scaled(
                 1024, 1024, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation).copy()
-        hidden = ref.edited(PageEdit('image_delete', annotation_id=identifier))
-        background = self.render_qimage(hidden, width)
+            if background is None or background.width() != width:
+                display = _display_without_annotations(page, {annot.xref})
+                background = _to_qimage(display.get_pixmap(
+                    matrix=self._page_matrix(page, ref.rotation, width), alpha=False))
         return image, background
+
+    def annotation_move_preview(self, ref, identifier, region, scale):
+        """Render the backdrop and transparent artwork once for the entire drag."""
+        import pymupdf as p
+        from app.pdfedits import identified_annotations, iter_annotations
+        from app.workspace import PageEdit
+        area = p.Rect(region)
+        scale = min(scale, 4096 / max(area.width, area.height),
+                    math.sqrt(4_000_000 / (area.width * area.height)))
+        with self._render_page(ref) as page:
+            annot = next((a for token, a in identified_annotations(page)
+                          if token == identifier and a.type[0] in (p.PDF_ANNOT_FREE_TEXT, p.PDF_ANNOT_LINE)), None)
+            if annot is None:
+                raise PdfError('要移动的批注已不存在。')
+            extra = p.Matrix(1, 1).prerotate(ref.rotation)
+            rotated = page.rect * extra
+            extra *= p.Matrix(1, 0, 0, 1, -rotated.x0, -rotated.y0)
+            pix = annot.get_pixmap(matrix=extra * p.Matrix(scale, scale), alpha=True)
+            artwork = QImage(pix.samples_mv, pix.width, pix.height, pix.stride,
+                          QImage.Format.Format_RGBA8888_Premultiplied).copy()
+            origin = (pix.x / scale, pix.y / scale)
+            annot_rect = annot.rect
+            overlapping = any(a.xref != annot.xref and not (a.rect & annot_rect).is_empty
+                              for a in iter_annotations(page))
+            if not overlapping:
+                overlapping = any(annot_rect.intersects(widget.rect) for widget in page.widgets())
+            if not overlapping and page.first_link:
+                overlapping = any(annot_rect.intersects(link['from'] * page.derotation_matrix)
+                                  for link in page.get_links())
+            backdrop = None
+            if not overlapping:
+                clipped = area & (page.rect * extra)
+                if not clipped.is_empty:
+                    bg_scale = min(scale, math.sqrt(16_000_000 / (clipped.width * clipped.height)),
+                                   8190 / max(clipped.width, clipped.height))
+                    bg_pix = page.get_pixmap(matrix=extra * p.Matrix(bg_scale, bg_scale),
+                                             clip=clipped * ~extra, alpha=False, annots=False)
+                    backdrop = (_to_qimage(bg_pix), (bg_pix.x / bg_scale, bg_pix.y / bg_scale), bg_scale)
+        if backdrop is None:
+            hidden = ref.edited(PageEdit('delete', annotation_id=identifier))
+            backdrop = self.render_region(hidden, region, scale)
+        return backdrop, (artwork, origin, scale)
 
     def remap_annotations(self, mapping):
         # A saved document has new page numbers and PDF coordinate systems.
         # Rebuild its metadata instead of carrying over stale link destinations.
         with self._annotation_lock:
-            for after in mapping.values():
+            for before, after in mapping.items():
+                markers = self._note_markers.get(before)
+                if markers is None:
+                    markers = self._annotation_cache.get(before, {}).get('note_rects')
                 self._annotation_cache.pop(after, None)
+                if markers is not None:
+                    self._cache_note_markers(after, markers)
 
-    def render_region(self, ref: PageRef, region: tuple[float, float, float, float], scale: float):
+    def render_region(self, ref: PageRef, region: tuple[float, float, float, float], scale: float, *, reader=False):
         """按屏幕像素密度重绘可见区域，坐标为最终旋转后的 PDF 点坐标。"""
         import pymupdf
         if not math.isfinite(scale) or scale <= 0 or not all(math.isfinite(v) for v in region):
@@ -927,12 +1350,14 @@ class PdfStore:
             scale = min(scale, math.sqrt(16_000_000 / (area.width * area.height)),
                         8190 / max(area.width, area.height))
             matrix = rotation * pymupdf.Matrix(scale, scale)
-            pix = self._display_for_page(ref, page).get_pixmap(matrix=matrix, clip=area * ~rotation, alpha=False)
+            display = self._reader_display_for_page(ref, page) if reader else self._display_for_page(ref, page)
+            pix = display.get_pixmap(matrix=matrix, clip=area * ~rotation, alpha=False)
         return _to_qimage(pix), (pix.x / scale, pix.y / scale), scale
 
     def _clear_edit_caches(self):
         with self._native_lock, self._draft_lock:
             self._display_key = self._display_list = None
+            self._reader_display_list = None
             self._textpages = OrderedDict()
             if self._draft is not None:
                 self._draft.close()
@@ -956,11 +1381,30 @@ class PdfStore:
                 yield src.preview_page_locked(ref.source_page)
             return
         import pymupdf
+        from app.pdfattachments import embedded_pdf_links
         from app.pdfedits import apply_edits
-        from app.pdfstructure import _destination
-        key = (ref.source_id, ref.source_page, ref.page_id, ref.revision)
+        from app.pdfstructure import _destination, page_pdf_matrix
+        key = (ref.source_id, ref.source_page, ref.page_id, ref.revision, ref.edits)
         with cancellable_lock(self._draft_lock, cancel):
-            if key != self._draft_key:
+            # Only extend the exact private draft. Undo, a different branch or
+            # another page must start from the source, even at the same depth.
+            if (key != self._draft_key and self._draft_key is not None and key[:3] == self._draft_key[:3]
+                    and ref.edits[-1].kind in ('mosaic', 'image', 'image_update', 'image_delete')
+                    and ref.edits[:-1] == self._draft_key[4]):
+                try:
+                    if ref.edits[-1].kind == 'mosaic':
+                        # Don't let a downsampled reader image change the next
+                        # patch's pixels compared with a fresh export replay.
+                        pymupdf.mupdf.pdf_empty_store(pymupdf._as_pdf_document(self._draft))
+                    apply_edits(self._draft[0], ref.edits[-1:])
+                    self._draft_key = key
+                except Exception as exc:
+                    # A failed native mutation may have changed part of the page.
+                    self._clear_edit_caches()
+                    if isinstance(exc, (ValueError, PdfError)):
+                        raise
+                    raise PdfError(tr('无法应用页面修改：{error}', error=str(exc))) from exc
+            elif key != self._draft_key:
                 if self._draft is not None:
                     self._draft.close()
                 self._draft = self._draft_key = None
@@ -980,13 +1424,16 @@ class PdfStore:
                                 except ValueError:
                                     target = dict(link)
                                 internal.append((link, target))
+                        source_matrix = page_pdf_matrix(original_page)
+                        internal.extend(({'from': rect * source_matrix}, {'embedded_pdf': target})
+                                        for rect, target in embedded_pdf_links(original_page))
                         # One-page drafts cannot hold cross-page destinations. Keep
                         # inert rectangles plus their original targets. Use unique URIs:
                         # get_links omits xrefs when some actions cannot be parsed.
                         for xref, kind, _ in draft[0].annot_xrefs():
                             if kind == pymupdf.PDF_ANNOT_LINK and (
                                     draft.xref_get_key(xref, 'Dest')[0] != 'null'
-                                    or draft.xref_get_key(xref, 'A/S')[1] in ('/GoTo', '/Named')):
+                                    or draft.xref_get_key(xref, 'A/S')[1] in ('/GoTo', '/Named', '/GoToE')):
                                 draft[0].delete_link({'xref': xref})
                         targets = {}
                         nonce = uuid4().hex
@@ -1006,34 +1453,42 @@ class PdfStore:
                     draft.close()
                     if isinstance(exc, (ValueError, PdfError)):
                         raise
-                    raise PdfError(f"无法应用页面修改：{exc}") from exc
+                    raise PdfError(tr('无法应用页面修改：{error}', error=str(exc))) from exc
             yield self._draft[0]
 
-    def cached_text_snapshot(self, ref, *, include_tables=True):
+    def cached_text_snapshot(self, ref, *, include_tables=True, infer_aligned_tables=False):
         """GUI-safe lookup: never wait for native rendering or parse a page."""
+        if ref is None or self._text_cache is None:
+            return None
         if not self._native_lock.acquire(blocking=False):
             return None
         try:
-            key = (ref.render_key, include_tables)
-            hit = self._text_cache.get(key) if self._text_cache is not None else None
-            if hit is None and not include_tables and self._text_cache is not None:
-                key = (ref.render_key, True)
+            if include_tables:
+                candidates = (((ref.render_key, True, True),)
+                              if infer_aligned_tables
+                              else ((ref.render_key, True, False), (ref.render_key, True, True)))
+            else:
+                candidates = ((ref.render_key, False, False),
+                              (ref.render_key, True, False),
+                              (ref.render_key, True, True))
+            for key in candidates:
                 hit = self._text_cache.get(key)
-            if hit is not None:
-                self._text_cache.move_to_end(key)
-                return hit[0]
+                if hit is not None:
+                    self._text_cache.move_to_end(key)
+                    return hit[0]
             return None
         finally:
             self._native_lock.release()
 
-    def text_snapshot(self, ref, *, include_tables=True):
+    def text_snapshot(self, ref, *, include_tables=True, infer_aligned_tables=False):
         from collections import OrderedDict
         import pymupdf
         import sys
         with self._native_lock, self._draft_lock:
             if self._text_cache is None:
                 self._text_cache = OrderedDict()
-            key = (ref.render_key, include_tables)
+            aligned = bool(include_tables and infer_aligned_tables)
+            key = (ref.render_key, include_tables, aligned)
             hit = self._text_cache.get(key)
             if hit is not None:
                 self._text_cache.move_to_end(key)
@@ -1041,12 +1496,28 @@ class PdfStore:
             with self._render_page(ref) as page:
                 from app.pdfedits import annotation_summary
                 flags = pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES
-                snapshot = dict(raw=self._textpage_for_page(ref, page, flags).extractRAWDICT(),
-                                annotations=annotation_summary(page))
+                if not include_tables:
+                    flags |= pymupdf.TEXT_COLLECT_VECTORS
+                raw = self._textpage_for_page(ref, page, flags).extractRAWDICT()
+                if not include_tables:
+                    # Keep just the thin horizontal rules for drag selection.
+                    # Other consumers expect text blocks only, even on drawings.
+                    raw['selection_rules'] = [b['bbox'] for b in raw['blocks']
+                                              if b['type'] == 3 and b.get('isrect')
+                                              and b['bbox'][3] - b['bbox'][1] <= 3]
+                    raw['blocks'] = [b for b in raw['blocks'] if b['type'] != 3]
+                snapshot = dict(raw=raw, annotations=annotation_summary(page))
                 if include_tables:
-                    from app.documentlayout import page_layout
-                    layout, _ = page_layout(page)
-                    snapshot['tables'] = [item['table'] for item in layout if item['kind'] == 'table']
+                    from app.documentlayout import page_layout, table_has_column_gutters
+                    layout, _ = (page_layout(page, infer_aligned_tables=True)
+                                 if aligned else page_layout(page))
+                    snapshot['aligned_tables_checked'] = aligned
+                    # Text alignment alone can draw column cuts through prose. Only
+                    # expose inferred cells to selection/translation if the source
+                    # actually has repeated whitespace between their columns.
+                    snapshot['tables'] = [item['table'] for item in layout if item['kind'] == 'table'
+                                          and (item['table'].detection_strategy != 'text'
+                                               or table_has_column_gutters(snapshot['raw'], item['table']))]
                 extra = pymupdf.Matrix(1, 1).prerotate(ref.rotation)
                 rotated = page.rect * extra
                 extra *= pymupdf.Matrix(1, 0, 0, 1, -rotated.x0, -rotated.y0)
@@ -1091,11 +1562,17 @@ class PdfStore:
                 matches.append(tuple((point.x, point.y) for point in points))
             return matches, bool(text.extractText().strip())
 
-    def prepare_replacement(self, ref, rectangle, text):
+    def check_replacement_source(self, ref, rectangle, raw):
+        from app.pdfedits import replacement_source
+        self.require_operation([ref], 'content_edit')
+        with self._render_page(ref) as page:
+            replacement_source(page, rectangle, raw)
+
+    def prepare_replacement(self, ref, rectangle, text, *, style=None):
         from app.pdfedits import prepare_replacement
         self.require_operation([ref], "content_edit")
         with self._render_page(ref) as page:
-            return prepare_replacement(page, rectangle, text)
+            return prepare_replacement(page, rectangle, text, style=style)
 
     def number_preview(self, pages, index, options, width):
         import pymupdf
@@ -1153,26 +1630,91 @@ class PdfStore:
                 return "annotate"
         return options.operation
 
+    def unchanged_pdf_source(self, pages):
+        """Return an immutable plain PDF snapshot only for an unmodified, complete page sequence."""
+        if not pages:
+            return None
+        sid = pages[0].source_id
+        source = self._source(sid)
+        if (source.path.lower().endswith('.pdf') and source.safety.signature == 'none'
+                and not source.safety.encrypted and not source.requires_copy
+                and not source.needs_encryption_choice and not source.lost_structures
+                and len(source.sizes) == len(pages)
+                and all(p.source_id == sid and p.source_page == i and not p.edits and not p.rotation
+                        for i, p in enumerate(pages))):
+            return source
+        return None
+
+    def export_compression(self, preview: WriteResult, dest: str, *, limit=0, cancel=None):
+        """Copy the validated preview bytes, including its original protection and structure."""
+        dest = os.path.abspath(dest)
+        self.require_operation(preview.pages, 'copy')
+        if self.is_source_destination(dest):
+            raise PdfError(tr('此操作只能另存副本，不能覆盖来源文件。'))
+        source = self._source(preview.pages[0].source_id)
+        with cancellable_lock(source.lock, cancel):
+            data = source.data
+            if source.closed or not data or source.path != preview.path:
+                raise PdfError(tr('请重新生成压缩预览。'))
+        if limit and len(data) >= limit:
+            raise PdfError(tr('压缩结果仍超过大小限制，未导出文件。'))
+        with cancellable_lock(self._native_lock, cancel):
+            expected = self._check_destination(dest)
+        fd, tmp = output_mkstemp(os.path.dirname(dest), prefix='.pdfasm-', suffix='.pdf', cancel=cancel)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                view = memoryview(data)
+                for offset in range(0, len(view), 4 * 1024 * 1024):
+                    check_cancel(cancel)
+                    stream.write(view[offset:offset + 4 * 1024 * 1024])
+            output_stamp = _file_stamp(tmp)
+            if output_stamp[2] != len(data):
+                raise PdfError(tr('请重新生成压缩预览。'))
+            commit_file(tmp, dest, expected, cancel=cancel)
+            tmp = None
+            self._written_stamps[_path_key(dest)] = output_stamp
+        finally:
+            if tmp and os.path.exists(tmp):
+                os.unlink(tmp)
+
     def write(self, pages: list[PageRef], dest: str, *, progress_callback=None,
               options: WriteOptions | None = None, register_result: bool = False, cancel=None,
               _prepare_only=False, _staging_dir=None) -> WriteResult | dict:
+        def attempt(recovery_signature=None):
+            return self._write_once(pages, dest, progress_callback=progress_callback, options=options,
+                                    register_result=register_result, cancel=cancel, _prepare_only=_prepare_only,
+                                    _staging_dir=_staging_dir, recovery_signature=recovery_signature)
+
+        try:
+            return attempt()
+        except _RepairDuringSave as exc:
+            expected = exc.expected
+        check_cancel(cancel)
+        if progress_callback:
+            progress_callback(0, 0, "正在检查原始 PDF 索引并恢复本次编辑")
+        return attempt(expected)
+
+    def _write_once(self, pages, dest, *, progress_callback, options, register_result, cancel,
+                    _prepare_only, _staging_dir, recovery_signature):
         if not pages:
             raise PdfError("没有可保存的页面")
         import pymupdf
-        from app.pdfstructure import document_signature, signature_state
+        from app.pdfstructure import document_signature, document_signature_difference, signature_state
         dest = os.path.abspath(dest)
         options = options or WriteOptions()
         check_cancel(cancel)
         if options.encryption:
             options.encryption.validate()
-        if options.editable_copy != (options.operation == "editable_copy"):
-            raise PdfError("签名副本必须使用专用的保护流程。")
         self.require_operation(pages, self.write_operation(pages, options))
+        signature_copy = self.has_signed_pages(pages)
         for ref in pages:
             for edit in ref.edits:
                 self.require_operation([ref], edit.operation)
         if options.outline is not None:
-            self.require_operation(pages, "outline")
+            # The merge outline is generated for the new document; it does not edit the signed source.
+            outline_sources = [ref for ref in pages if self._source(ref.source_id).safety.signature != 'present'] if (
+                signature_copy and options.operation == 'merge') else pages
+            self.require_operation(outline_sources, "outline")
         if options.page_numbers is not None:
             self.require_operation(pages, "content_edit" if options.page_numbers.mode == "visible" else "outline")
         if cancel:
@@ -1183,20 +1725,22 @@ class PdfStore:
                     original_progress(current, total, message)
             progress_callback = guarded_progress
         sources = {sid: self._source(sid) for sid in dict.fromkeys(p.source_id for p in pages)}
+        for source in sources.values():
+            if source.safety.signature not in ('none', 'present'):
+                raise PdfError(source.safety.read_only_reason)
+        self.require_signature_copy_target(dest, signed_pages=signature_copy, operation=options.operation)
         if any(source.requires_copy for source in sources.values()) and self.is_source_destination(dest):
             raise PdfError('图片导入或扫描件增强后请另存副本，不能覆盖来源文件。')
-        if (any(edit.kind in ('page_geometry', 'seam_stamp', 'seam_remove') for ref in pages for edit in ref.edits)
+        if (any(edit.kind in ('page_geometry', 'seam_stamp', 'seam_remove', 'color_cleanup') for ref in pages for edit in ref.edits)
                 and self.is_source_destination(dest)):
-            raise PdfError('调整页面、骑缝章或纠偏后请另存副本，不能覆盖来源文件。')
-        if not options.editable_copy:
-            for source in sources.values():
-                if source.safety.signature != "none":
-                    raise PdfError(source.safety.read_only_reason)
+            raise PdfError('页面工具处理后请另存副本，不能覆盖来源文件。')
         for ref in pages:
             if not 0 <= ref.source_page < len(sources[ref.source_id].sizes) or ref.rotation % 90:
                 raise PdfError("页面引用或旋转角度无效，已停止写入。")
         target_stamp = self._check_destination(dest)
-        if (options.editable_copy or options.encryption or options.compression or options.page_numbers) and self.is_source_destination(dest):
+        if recovery_signature is not None and (target_stamp is not None or self.is_source_destination(dest)):
+            raise PdfError("PDF 的内部索引有错误，恢复副本需要尚未使用的新文件名。")
+        if (options.encryption or options.compression or options.page_numbers) and self.is_source_destination(dest):
             raise PdfError("此操作只能另存副本，不能覆盖来源文件。")
         if options.allow_structure_loss and self.is_source_destination(dest):
             raise PdfError("特殊结构只能另存副本，不能覆盖已打开的来源文件。")
@@ -1210,16 +1754,19 @@ class PdfStore:
         candidate = None
         result_sid = None
         try:
+            # Reject an unwritable folder before assembly. The staging directory
+            # is already on a writable volume; the parent checked the real destination.
+            require_writable_directory(_staging_dir or folder, cancel=cancel)
             with ExitStack() as locks:
                 for source in sources.values():
                     locks.enter_context(cancellable_lock(source.lock, cancel))
                     source.doc_locked()
-                out, password, keep_encryption, warnings = self._assemble(pages, sources, options, progress_callback)
+                out, password, keep_encryption, warnings = self._assemble(
+                    pages, sources, options, progress_callback, recover=recovery_signature is not None, cancel=cancel)
             check_cancel(cancel)
-            if options.editable_copy:
+            if signature_copy:
                 from app.pdfsecurity import freeze_signatures
                 freeze_signatures(out, progress_callback, cancel)
-                warnings.append("签名外观已冻结，原数字签名效力不会保留；其他表单仍可填写。")
             if options.compression in (*COMPRESSION_PRESETS, "custom"):
                 dpi, quality = COMPRESSION_PRESETS.get(options.compression,
                     (options.compression_dpi, options.compression_quality))
@@ -1231,11 +1778,16 @@ class PdfStore:
                 if options.compression_grayscale:
                     out.recolor(1)
                 optimize_images(out, dpi=dpi, quality=quality, preserve_lossless=options.compression == 'high',
+                                lossless_checked=options.compression_lossless_checked,
                                 progress=progress_callback, cancel=cancel)
             elif options.compression == 'quality':
                 from app.pdfcompress import optimize_images
                 optimize_images(out, progress=progress_callback, cancel=cancel)
-            elif options.compression not in ("", "quality"):
+            elif options.compression == 'target':
+                # The dialog supplies its already optimized, lossless snapshot.
+                if options.compression_target_bytes <= 0:
+                    raise PdfError("请输入有效的文件大小。")
+            elif options.compression:
                 raise PdfError("未知压缩档位")
             check_cancel(cancel)
             subset = False
@@ -1268,9 +1820,13 @@ class PdfStore:
                 subset |= apply_page_numbers(out, options.page_numbers, progress_callback, cancel)
             if subset or (options.compression and not out.is_form_pdf and not out.has_annots()):
                 out.subset_fonts()
-            expected = document_signature(out)
-            os.makedirs(folder, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(suffix=".pdf", prefix=".pdfasm-", dir=_staging_dir or folder)
+            annotation_pages = range(len(pages))
+            expected = document_signature(out, annotation_pages=annotation_pages)
+            if recovery_signature is not None:
+                difference = document_signature_difference(recovery_signature, expected)
+                if difference:
+                    raise _recovery_error(f"重建索引后，{difference}")
+            fd, tmp = output_mkstemp(_staging_dir or folder, prefix=".pdfasm-", suffix=".pdf", cancel=cancel)
             os.close(fd)
             if progress_callback:
                 progress_callback(0, 0, f"正在压缩并写入 · {os.path.basename(dest)}")
@@ -1281,11 +1837,30 @@ class PdfStore:
                 encryption_args = dict(encryption=setting.algorithm,
                                        user_pw=password, owner_pw=setting.owner_password or password,
                                        permissions=setting.permissions)
-            out.save(tmp, garbage=4, deflate=True, deflate_images=bool(options.compression),
-                     deflate_fonts=bool(options.compression), use_objstms=int(bool(options.compression)),
-                     raise_on_repair=True, **encryption_args)
+            # A random replacement trailer ID can grow a repeated lossless
+            # export by several bytes even when every page is unchanged.
+            keep_id = (options.compression == 'quality' and options.encryption is None
+                       and options.outline is None and options.page_numbers is None
+                       and recovery_signature is None and self.unchanged_pdf_source(pages) is not None)
+            try:
+                out.save(tmp, garbage=4, deflate=True, deflate_images=bool(options.compression),
+                         deflate_fonts=bool(options.compression), use_objstms=int(bool(options.compression)),
+                         no_new_id=keep_id, raise_on_repair=True, **encryption_args)
+            except Exception as exc:
+                if str(exc) != "Document save did a repair" or not out.is_repaired:
+                    raise
+                if recovery_signature is not None:
+                    raise _recovery_error("写入恢复副本时，PDF 引擎仍需重建索引。") from exc
+                if target_stamp is not None or self.is_source_destination(dest):
+                    raise PdfError("PDF 的内部索引有错误。请另存为新文件名，程序会尝试修复并核对本次编辑。") from exc
+                raise _RepairDuringSave(expected) from exc
             out.close()
             out = None
+            if options.compression == 'target':
+                from app.pdfcompress import fit_to_size
+                fit_to_size(tmp, password, options.compression_target_bytes, progress_callback, cancel)
+                if not (_prepare_only or register_result) and os.path.getsize(tmp) >= options.compression_target_bytes:
+                    raise PdfError("压缩结果仍超过大小限制，未导出文件。")
             if progress_callback:
                 progress_callback(0, 0, "正在重新打开并核对待保存文件")
             with open(tmp, "rb") as fh:
@@ -1297,10 +1872,29 @@ class PdfStore:
                     authentication = check.authenticate(password or "")
                     if authentication <= 0:
                         raise PdfError("待保存文件的加密校验失败，原文件未改动。")
-                if check.is_repaired or document_signature(check) != expected:
-                    raise PdfError("待保存文件的页面、跳转或对象核对失败，原文件未改动。")
-                if options.editable_copy and signature_state(check) != "none":
+                if recovery_signature is not None:
+                    protection = next(iter(sources.values())).safety
+                    keep_permissions = keep_encryption and protection.encrypted and not options.encryption
+                    if (options.encryption or keep_permissions) and not authentication:
+                        raise _recovery_error("副本缺少应保留的密码保护。")
+                    if keep_permissions and check.permissions != protection.permissions:
+                        raise _recovery_error("副本的文档权限发生变化。")
+                    try:
+                        check.repair()  # Also check objects that reopening alone would not load.
+                    except Exception as exc:
+                        raise _recovery_error("重新打开副本后，无法完成内部索引检查。") from exc
+                actual = document_signature(check, annotation_pages=annotation_pages)
+                difference = document_signature_difference(expected, actual)
+                if check.is_repaired and not difference:
+                    difference = "文件的内部索引仍需修复。"
+                if difference:
+                    if recovery_signature is not None:
+                        raise _recovery_error(f"核对副本时发现{difference}")
+                    raise PdfError(f"核对待保存文件时发现{difference}已停止保存，原文件未改动。")
+                if signature_copy and signature_state(check) != "none":
                     raise PdfError("签名验证结构未完整移除，已停止输出。")
+                if recovery_signature is not None:
+                    warnings.append("源 PDF 的内部索引有错误。副本已重建索引，并核对了页面、批注和书签。")
                 candidate = _Source(dest, check, data, password, authentication, _file_stamp(tmp))
                 check = None
             finally:
@@ -1335,6 +1929,10 @@ class PdfStore:
             return result
         except (PdfError, OperationCancelled):
             raise
+        except OutputPermissionError as exc:
+            if _prepare_only:
+                raise
+            raise PdfError(str(exc)) from exc
         except Exception as exc:
             raise PdfError(str(exc)) from exc
         finally:
@@ -1398,6 +1996,25 @@ class PdfStore:
             if progress_callback:
                 progress_callback(index + 1, len(dests), f"已写出 · {os.path.basename(dest)}")
         return tuple(results)
+
+    def commit_pdf_replacement(self, staged, dest, expected, page_count, *, cancel=None):
+        """Load and validate the new pages before replacing the file backing an open tab."""
+        key = _path_key(dest)
+        with cancellable_lock(self._native_lock, cancel):
+            pages = self._load(staged, cancel=cancel)
+            sid = pages[0].source_id
+            source = self._source(sid)
+            try:
+                if len(pages) != page_count or source.doc.is_repaired:
+                    raise PdfError("待保存文件校验失败，原文件未改动。")
+                pages = [replace(page, source_path=dest) for page in pages]
+                commit_file(staged, dest, expected, cancel=cancel)
+            except Exception:
+                self._sources.pop(sid).close()
+                raise
+            source.path = dest
+            self._written_stamps[key] = source.disk_stamp
+            return pages
 
 
 def is_encrypted_file(path: str) -> bool:

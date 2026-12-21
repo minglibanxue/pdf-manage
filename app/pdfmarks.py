@@ -8,6 +8,11 @@ from functools import lru_cache
 TEXT_SETTINGS = "ZhiXuText"
 WATERMARK_PREFIX = "zhixu-watermark-"
 WATERMARK_DATA = "ZhiXuWatermarkData"
+WATERMARK_ALIGNMENTS = {"left": 0, "center": 1, "right": 2}
+
+
+class TextBoxDoesNotFit(ValueError):
+    """The target page cannot accommodate the requested text and font size."""
 
 
 def set_appearance(page, annot, document, opacity=1):
@@ -54,11 +59,43 @@ def text_settings(page, annot):
                     and isinstance(settings.get("fontsize"), (int, float))
                     and 6 <= settings["fontsize"] <= 144
                     and isinstance(settings.get("color"), list) and len(settings["color"]) == 3
-                    and all(isinstance(c, (int, float)) and 0 <= c <= 1 for c in settings["color"])):
+                    and all(isinstance(c, (int, float)) and 0 <= c <= 1 for c in settings["color"])
+                    and (settings.get("group") is None or
+                         isinstance(settings["group"], str) and 1 <= len(settings["group"]) <= 128)):
                 return settings
         except (ValueError, TypeError):
             pass
-    return dict(font="Microsoft YaHei", fontsize=12, color=annot.colors.get("stroke") or (0, 0, 0))
+    color = annot.colors.get("stroke") or ()
+    if len(color) not in (1, 3, 4) or not all(isinstance(c, (int, float)) and 0 <= c <= 1 for c in color):
+        color = (0, 0, 0)
+    elif len(color) == 1:  # DeviceGray
+        color = (color[0],) * 3
+    elif len(color) == 4:  # DeviceCMYK
+        color = tuple((1 - ink) * (1 - color[3]) for ink in color[:3])
+    return dict(font="Microsoft YaHei", fontsize=12, color=color)
+
+
+def group_text_box_ids(page, group):
+    from app.pdfedits import identified_annotations
+    for identifier, annot in identified_annotations(page):
+        if annot.type[0] == 2 and text_settings(page, annot).get("group") == group:
+            yield identifier
+
+
+def move_text_box(page, annot, target):
+    """Translate the PDF coordinates while retaining the existing appearance and metadata."""
+    from pymupdf import mupdf
+    from app.pdfstructure import page_pdf_matrix
+
+    to_pdf = page.rotation_matrix * ~page_pdf_matrix(page)
+    delta = target * to_pdf - annot.rect.tl * to_pdf
+    native = mupdf.pdf_annot_obj(annot.this)
+    for key in ("Rect", "CL"):
+        array = mupdf.pdf_dict_gets(native, key)
+        count = mupdf.pdf_array_len(array)
+        if count:
+            values = (mupdf.pdf_array_get_real(array, i) + delta[i % 2] for i in range(count))
+            page.parent.xref_set_key(annot.xref, key, "[" + " ".join(f"{v:.9f}" for v in values) + "]")
 
 
 def add_text_box(page, edit):
@@ -70,9 +107,35 @@ def add_text_box(page, edit):
         page.set_rotation(rotation)
 
 
-def _add_text_box(page, edit):
+@lru_cache(maxsize=2)
+def _text_box_appearance(text, family, fontsize, color, width, height, available):
+    """Keep only finished PDF bytes. Identical boxes can share layout and font subsetting."""
     import pymupdf as p
     from app.pdfedits import replacement_font
+    with p.open() as document:
+        height = min(max(height, fontsize * 1.6), available)
+        scratch = document.new_page(width=width, height=height)
+        glyphs = set(text) - {"\r", "\n", "\t"}
+        font, name, buffer = replacement_font(scratch, glyphs, family)
+        if any(font.glyph_advance(ord(c)) * fontsize > width + .001 for c in glyphs):
+            raise TextBoxDoesNotFit("文字超出页面，请减小字号、增大框宽或减少内容。")
+        scratch.insert_font(fontname=name, fontbuffer=buffer)
+        box = p.Rect(0, 0, width, height)
+        spare = scratch.insert_textbox(box, text, fontname=name, fontsize=fontsize, color=color)
+        if spare < 0 and height < available:
+            box.y1 = min(available, height - spare + fontsize * .25)
+            scratch.set_mediabox(box)
+            spare = scratch.insert_textbox(box, text, fontname=name, fontsize=fontsize, color=color)
+        if spare < 0:
+            raise TextBoxDoesNotFit("文字超出页面，请减小字号、增大框宽或减少内容。")
+        if buffer is not None:
+            document.subset_fonts()
+        return document.tobytes(garbage=3, deflate=True), box.height, buffer is not None
+
+
+def _add_text_box(page, edit):
+    import pymupdf as p
+    from app.pdfedits import available_annotation_id, iter_annotations
     settings = dict(edit.details)
     fontsize = float(settings.get("fontsize", 12))
     if not 6 <= fontsize <= 144 or not edit.text.strip() or len(edit.text) > 20000:
@@ -82,33 +145,23 @@ def _add_text_box(page, edit):
     if area.is_empty or not all(math.isfinite(v) for v in area) or not bounds.contains(area):
         raise ValueError("文本框须放在页面内。")
     visible = area * page.rotation_matrix
-    with p.open() as document:
-        available = page.rect.y1 - visible.y0
-        scratch = document.new_page(width=visible.width, height=available)
-        glyphs = "".join(c for c in edit.text if c not in "\r\n\t")
-        font, name, buffer = replacement_font(scratch, glyphs, settings.get("font", "Microsoft YaHei"))
-        scratch.insert_font(fontname=name, fontbuffer=buffer)
-        box = p.Rect(0, 0, visible.width, min(max(visible.height, fontsize * 1.6), available))
-        result = scratch.insert_textbox(box, edit.text, fontname=name, fontsize=fontsize, color=edit.color)
-        if result < 0 and box.height < available:
-            box.y1 = min(available, box.height - result + fontsize * .25)
-            result = scratch.insert_textbox(box, edit.text, fontname=name, fontsize=fontsize, color=edit.color)
-        if result < 0:
-            raise ValueError("文字超出页面，请减小字号、增大框宽或减少内容。")
-        # The appearance's MediaBox must match its annotation rectangle.
-        final = document.new_page(width=visible.width, height=box.height)
-        final.insert_font(fontname=name, fontbuffer=buffer)
-        if final.insert_textbox(final.rect, edit.text, fontname=name, fontsize=fontsize, color=edit.color) < 0:
-            raise ValueError("文字放不下，请调整字号或文本框。")
-        document.delete_page(0)
-        document.subset_fonts()
-        visible.y1 = visible.y0 + box.height
+    appearance, height, embedded = _text_box_appearance(
+        edit.text, settings.get("font", "Microsoft YaHei"), fontsize, tuple(edit.color),
+        visible.width, visible.height, page.rect.y1 - visible.y0)
+    with p.open(stream=appearance, filetype="pdf") as document:
+        visible.y1 = visible.y0 + height
         area = visible * page.derotation_matrix
-        previous = next((a for a in (page.annots() or ()) if a.info.get("id") == edit.annotation_id), None)
-        if edit.kind == "freetext_update" and previous is None:
-            raise ValueError("要修改的文本框已不存在。")
+        identifier, previous = edit.annotation_id, None
+        if edit.kind == "freetext_update":
+            previous = next((a for a in iter_annotations(page)
+                             if a.type[0] == p.PDF_ANNOT_FREE_TEXT and a.info["id"] == identifier), None)
+            if previous is None:
+                raise ValueError("要修改的文本框已不存在。")
+        elif identifier:
+            identifier = available_annotation_id(identifier, {name for _, _, name in page.annot_xrefs()})
         annot = page.add_freetext_annot(area, edit.text, fontsize=fontsize, text_color=edit.color)
-        page.parent.xref_set_key(annot.xref, "NM", p.get_pdf_str(edit.annotation_id))
+        if identifier:
+            page.parent.xref_set_key(annot.xref, "NM", p.get_pdf_str(identifier))
         settings.update(fontsize=fontsize, color=list(edit.color))
         page.parent.xref_set_key(annot.xref, TEXT_SETTINGS, p.get_pdf_str(json.dumps(settings, ensure_ascii=False)))
         if page.rotation:
@@ -120,7 +173,7 @@ def _add_text_box(page, edit):
             set_appearance(page, annot, document)
         if previous is not None:
             page.delete_annot(previous)
-    return buffer is not None
+    return embedded
 
 
 def is_watermark(page, annot):
@@ -172,6 +225,14 @@ def watermark_settings(page, annot):
             return None
         if options.get("rotation", 0) not in (0, 90, 180, 270):
             return None
+        align = options.get("align", "center")
+        if align not in WATERMARK_ALIGNMENTS:
+            align = "center"
+        line_spacing = options.get("line_spacing", 1.0)
+        if (isinstance(line_spacing, bool) or not isinstance(line_spacing, (int, float))
+                or not math.isfinite(line_spacing) or not 0.5 <= float(line_spacing) <= 3.0):
+            line_spacing = 1.0
+        options.update(align=align, line_spacing=float(line_spacing))
         watermark_layout(600, 800, 200, 72, options)
         return settings
     except (ValueError, TypeError, KeyError, AttributeError, RuntimeError):
@@ -278,8 +339,8 @@ def add_watermark(page, edit):
         page.set_rotation(rotation)
 
 
-@lru_cache(maxsize=2)
-def watermark_base(text, color, image=""):
+@lru_cache(maxsize=8)
+def watermark_base(text, color, image="", align="center", line_spacing=1.0):
     """Shared unrotated vector source for preview and saved annotations."""
     import pymupdf as p
     from app.pdfedits import replacement_font
@@ -297,16 +358,29 @@ def watermark_base(text, color, image=""):
             original = base.new_page(width=width, height=height)
             original.insert_image(original.rect, stream=data)
         else:
-            if not text.strip() or len(text) > 1000:
+            if align not in WATERMARK_ALIGNMENTS:
+                raise ValueError("水印对齐方式无效。")
+            if (isinstance(line_spacing, bool) or not isinstance(line_spacing, (int, float))
+                    or not math.isfinite(line_spacing) or not 0.5 <= float(line_spacing) <= 3.0):
+                raise ValueError("水印行距无效。")
+            normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+            if not normalized.strip() or len(normalized) > 1000:
                 raise ValueError("文字水印请输入 1～1000 个字符。")
             original = base.new_page()
-            font, name, buffer = replacement_font(original, "".join(c for c in text if c not in "\r\n\t"), "Microsoft YaHei")
-            lines = text.splitlines() or [text]
-            width = max(font.text_length(line, fontsize=36) for line in lines) + 24
-            height = max(72, len(lines) * 60)
+            font, name, buffer = replacement_font(original, "".join(c for c in normalized if c not in "\r\n\t"), "Microsoft YaHei")
+            lines = normalized.split("\n")
+            max_line_width = max((font.text_length(line, fontsize=36) for line in lines), default=0.0)
+            width = max(72.0, max_line_width + 72.0)
+            default_lh = max(1.0, float(font.ascender - font.descender))
+            spacing = float(line_spacing)
+            line_step = max(60.0, default_lh * 36.0 * spacing * 1.15)
+            height = max(72.0, len(lines) * line_step + 48.0)
             original = base.new_page(width=width, height=height)
             original.insert_font(fontname=name, fontbuffer=buffer)
-            if original.insert_textbox(original.rect, text, fontname=name, fontsize=36, color=color, align=1) < 0:
+            textbox_rect = p.Rect(12, 12, width - 12, height - 12)
+            box_kwargs = {} if abs(spacing - 1.0) <= 1e-6 else {"lineheight": default_lh * spacing}
+            if original.insert_textbox(textbox_rect, normalized, fontname=name, fontsize=36, color=color,
+                                       align=WATERMARK_ALIGNMENTS[align], **box_kwargs) < 0:
                 raise ValueError("文字水印放不下，请减少内容。")
             # 用实际字形边界定位，避免文本框下方的空白让旋转水印看起来偏心。
             ink = p.Rect()
@@ -386,7 +460,11 @@ def _add_watermark(page, edit):
     opacity = float(options.get("opacity", .2))
     if not .05 <= opacity <= 1:
         raise ValueError("水印透明度无效。")
-    data, width, height = watermark_base(edit.text, tuple(edit.color), options.get("image", ""))
+    text = edit.text.replace("\r\n", "\n").replace("\r", "\n")
+    data, width, height = watermark_base(
+        text, tuple(edit.color), options.get("image", ""),
+        options.get("align", "center"), options.get("line_spacing", 1.0),
+    )
     mark_width, mark_height, locations = watermark_layout(page.rect.width, page.rect.height, width, height, options)
     angle = float(options.get("angle", 45))
     radians = math.radians(angle)
@@ -400,14 +478,14 @@ def _add_watermark(page, edit):
         metadata = page.parent.get_new_xref()
         page.parent.update_object(metadata, "<<>>")
         saved_options = {key: value for key, value in options.items() if key != "target"}
-        page.parent.update_stream(metadata, json.dumps(dict(version=1, text=edit.text,
+        page.parent.update_stream(metadata, json.dumps(dict(version=1, text=text,
             color=edit.color, options=saved_options), ensure_ascii=False).encode("utf-8"))
         for ordinal, (x, y) in enumerate(locations):
             area = p.Rect(x, y, x + mark_width, y + mark_height) * page.derotation_matrix
             annot = page.add_stamp_annot(area)
             if annot.set_rect(area) is False:
                 raise ValueError("水印位置无法应用。")
-            annot.set_info(title="纸序 PDF 水印", content=edit.text if not options.get("image") else "图片水印")
+            annot.set_info(title="纸序 PDF 水印", content=text if not options.get("image") else "图片水印")
             page.parent.xref_set_key(annot.xref, "NM", p.get_pdf_str(f"{edit.annotation_id}-{ordinal}"))
             page.parent.xref_set_key(annot.xref, "ZhiXuWatermark", p.get_pdf_str("1"))
             page.parent.xref_set_key(annot.xref, WATERMARK_DATA, f"{metadata} 0 R")

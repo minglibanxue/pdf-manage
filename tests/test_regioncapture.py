@@ -3,10 +3,10 @@ import hashlib
 
 import pymupdf as p
 import pytest
-from PyQt6.QtCore import QPointF, QRectF, QThreadPool, Qt
+from PyQt6.QtCore import QEvent, QObject, QPointF, QRectF, QThreadPool, Qt
 from PyQt6.QtGui import QFont, QImage
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QLabel
 
 from app.output import OperationCancelled
 from app.pdfedits import annotation_summary
@@ -209,6 +209,7 @@ def test_native_window_drag_reaches_capture_instead_of_cancelling(capture_app, t
         exported = []
         monkeypatch.setattr(capture, 'export', lambda *args: exported.append(args))
         window.capture_action.trigger()
+        capture_app.processEvents()
         assert capture.active
         view = window.preview_view
         bounds = view.page_rects[0]
@@ -227,9 +228,11 @@ def test_native_window_drag_reaches_capture_instead_of_cancelling(capture_app, t
         assert exported[0][2] == pytest.approx((30, 30, 180, 130), abs=2)
         assert not window.ws.dirty
         window.capture_action.trigger()
+        capture_app.processEvents()
         QTest.keyClick(view, Qt.Key.Key_Escape)
         assert not capture.active
         window.capture_action.trigger()
+        capture_app.processEvents()
         QTest.mouseClick(window.review_button, Qt.MouseButton.LeftButton)
         assert not capture.active
     finally:
@@ -237,3 +240,255 @@ def test_native_window_drag_reaches_capture_instead_of_cancelling(capture_app, t
         window.close()
         QThreadPool.globalInstance().waitForDone(30000)
         capture_app.processEvents()
+
+
+@pytest.fixture
+def capture_window(capture_app, tmp_path, monkeypatch):
+    from app.ui import MainWindow
+    from app import regioncapture
+
+    path = tmp_path / 'copy-region.pdf'
+    with p.open() as document:
+        page = document.new_page(width=300, height=220)
+        page.insert_text((30, 45), 'Amount: 10,000')
+        note = page.add_rect_annot((20, 25, 195, 55))
+        note.set_info(content='核对金额')
+        note.update()
+        document.save(path)
+    previews = []
+
+    class FakeDialog:
+        DialogCode = regioncapture.CaptureDialog.DialogCode
+
+        def __init__(self, host, image, count, index, source_path):
+            previews.append(image)
+
+        def exec(self):
+            return self.DialogCode.Rejected
+
+        def deleteLater(self):
+            pass
+
+    monkeypatch.setattr(regioncapture, 'CaptureDialog', FakeDialog)
+    window = MainWindow()
+    refs = window.store.load(str(path))
+    window.ws.open_replace(refs, str(path))
+    window.resize(1100, 850)
+    window.show()
+    window.refresh()
+    capture_app.processEvents()
+    sentinel = QImage(7, 5, QImage.Format.Format_RGB32)
+    sentinel.fill(Qt.GlobalColor.red)
+    QApplication.clipboard().setImage(sentinel)
+    try:
+        yield window, previews, sentinel
+    finally:
+        window.region_capture.cancel()
+        window.ws.reset()
+        window.close()
+        QThreadPool.globalInstance().waitForDone(30000)
+        capture_app.processEvents()
+
+
+def _drag(window, start, end):
+    # Entering capture hides the review bar; let the view geometry settle before mapping PDF coordinates.
+    QTest.qWait(40)
+    view = window.preview_view
+    bounds = view.page_rects[0]
+    a = view.mapFromScene(bounds.topLeft() + QPointF(*start))
+    b = view.mapFromScene(bounds.topLeft() + QPointF(*end))
+    native = window.windowHandle()
+    QTest.mousePress(native, Qt.MouseButton.LeftButton, pos=view.viewport().mapTo(window, a))
+    QTest.mouseMove(native, view.viewport().mapTo(window, b))
+    QTest.mouseRelease(native, Qt.MouseButton.LeftButton, pos=view.viewport().mapTo(window, b))
+    QTest.qWait(50)
+
+
+def _hint_visible(window):
+    hint = window.preview_view.viewport().findChild(QLabel, 'captureCopiedHint')
+    return hint is not None and hint.isVisible()
+
+
+def _capture_button(window, app):
+    from PyQt6.QtWidgets import QStyle, QStyleOptionToolButton, QToolButton
+
+    window.open_annotation_tools()
+    app.processEvents()
+    tools = window.annotation_tools
+    action = tools.capture_split_action
+    bar = tools.tool_bar
+    assert action in bar.actions()
+    assert window.capture_action not in bar.actions() and window.capture_copy_action not in bar.actions()
+    assert action.menu().actions() == [window.capture_copy_action, window.capture_action]
+    button = bar.widgetForAction(action)
+    assert button.isVisible() and button.popupMode() == QToolButton.ToolButtonPopupMode.MenuButtonPopup
+    option = QStyleOptionToolButton()
+    button.initStyleOption(option)
+    zone = QStyle.ComplexControl.CC_ToolButton
+    arrow = button.style().subControlRect(zone, option, QStyle.SubControl.SC_ToolButtonMenu, button)
+    main = button.rect()
+    main.setRight(arrow.left() - 1)
+    assert main.width() >= 26 and arrow.width() >= 16 and button.rect().contains(arrow)
+    # Qt's stylesheet reports the whole widget as SC_ToolButton. Exercise the
+    # two positions with real button events rather than relying on hitTest.
+    return button, main, arrow
+
+
+def test_select_and_copy_copies_on_release_without_preview_and_stays_active(capture_app, capture_window):
+    window, previews, sentinel = capture_window
+    capture = window.region_capture
+    regions = []
+    original_export = capture.export
+
+    def spy(ref, index, region, copy_only=False):
+        regions.append(region)
+        original_export(ref, index, region, copy_only)
+
+    capture.export = spy
+    button, main, _ = _capture_button(window, capture_app)
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton, pos=main.center())
+    capture_app.processEvents()
+    assert capture.active and capture.copy_only
+    unparented_windows = []
+
+    class WindowObserver(QObject):
+        def eventFilter(self, watched, event):
+            if (event.type() == QEvent.Type.Show and watched.isWidgetType() and watched.isWindow()
+                    and watched.parentWidget() is None):
+                unparented_windows.append(watched.metaObject().className())
+            return False
+
+    observer = WindowObserver()
+    capture_app.installEventFilter(observer)
+    try:
+        _drag(window, (20, 20), (200, 120))
+        capture_app.processEvents()
+    finally:
+        capture_app.removeEventFilter(observer)
+    assert not unparented_windows
+    copied = QApplication.clipboard().image()
+    assert previews == []
+    assert copied != sentinel and not copied.isNull()
+    # Same generation as the preview entry: identical pixels for the same region.
+    ref = window.ws.pages[0]
+    assert regions[0] == pytest.approx((20, 20, 200, 120), abs=2)
+    expected, _ = render_capture(window.store, ref, regions[0], lambda *a: None, lambda: False)
+    assert copied == expected
+    hint = window.preview_view.viewport().findChild(QLabel, 'captureCopiedHint')
+    assert hint is not None and hint.isVisible() and hint.text() == '已复制'
+    # Continuous selection: still in copy mode for the next drag.
+    assert capture.active and capture.copy_only
+    assert window.stack.currentIndex() == 0
+    _drag(window, (30, 30), (150, 100))
+    capture_app.processEvents()
+    assert previews == [] and QApplication.clipboard().image() != sentinel
+    QTest.keyClick(window.preview_view, Qt.Key.Key_Escape)
+    assert not capture.active
+
+
+def test_select_and_copy_keeps_clipboard_on_invalid_selection_and_escape(capture_app, capture_window):
+    window, previews, sentinel = capture_window
+    capture = window.region_capture
+    window.capture_copy_action.trigger()
+    _drag(window, (50, 50), (50, 50))
+    capture_app.processEvents()
+    assert capture.active and capture.copy_only
+    QTest.keyClick(window.preview_view, Qt.Key.Key_Escape)
+    capture_app.processEvents()
+    assert not capture.active
+    assert previews == [] and QApplication.clipboard().image() == sentinel
+    assert not _hint_visible(window)
+
+
+def test_select_and_copy_keeps_clipboard_when_generation_fails(capture_app, capture_window, monkeypatch):
+    from app import regioncapture
+    window, previews, sentinel = capture_window
+    warnings = []
+    monkeypatch.setattr(regioncapture.QMessageBox, 'warning', lambda *a, **k: warnings.append(a[2]))
+
+    def fail(*args, **kwargs):
+        raise PdfError('生成失败')
+
+    monkeypatch.setattr(regioncapture, 'render_capture', fail)
+    window.capture_copy_action.trigger()
+    _drag(window, (20, 20), (200, 120))
+    capture_app.processEvents()
+    assert warnings == ['生成失败']
+    assert previews == [] and QApplication.clipboard().image() == sentinel
+    assert not _hint_visible(window)
+
+
+@pytest.mark.parametrize('keyboard', [False, True])
+def test_capture_dropdown_opens_preview_without_copying(capture_app, capture_window, keyboard):
+    from PyQt6.QtCore import QTimer
+
+    window, previews, sentinel = capture_window
+    capture = window.region_capture
+    button, _, arrow = _capture_button(window, capture_app)
+    menu = button.defaultAction().menu()
+    states = []
+    triggered = []
+    window.capture_action.triggered.connect(lambda: triggered.append(True))
+
+    def choose_preview():
+        states.append(capture.active)
+        if keyboard:
+            menu.setActiveAction(window.capture_copy_action)
+            QTest.keyClick(menu, Qt.Key.Key_Down)
+            if menu.activeAction() is window.capture_action:
+                QTest.keyClick(menu, Qt.Key.Key_Return)
+        else:
+            target = menu.actionGeometry(window.capture_action).center()
+            QTest.mouseMove(menu, target)
+            QTest.mouseClick(menu, Qt.MouseButton.LeftButton, pos=target)
+        menu.hide()
+
+    def on_popup():
+        QTimer.singleShot(0, choose_preview)
+
+    menu.aboutToShow.connect(on_popup)
+    try:
+        if keyboard:
+            QApplication.setActiveWindow(window)
+            button.setFocus()
+            QTest.keyClick(button, Qt.Key.Key_Down, Qt.KeyboardModifier.AltModifier)
+        else:
+            QTest.mouseClick(button, Qt.MouseButton.LeftButton, pos=arrow.center())
+        capture_app.processEvents()
+    finally:
+        menu.aboutToShow.disconnect(on_popup)
+        menu.hide()
+    assert states == [False] and triggered == [True]
+    assert capture.active and not capture.copy_only
+    _drag(window, (20, 20), (200, 120))
+    capture_app.processEvents()
+    assert len(previews) == 1
+    assert QApplication.clipboard().image() == sentinel
+    assert not capture.active
+
+
+def test_select_and_copy_is_blocked_for_a_pdf_without_copy_permission(capture_app, capture_window, tmp_path, monkeypatch):
+    from app import regioncapture
+    window, previews, sentinel = capture_window
+    path = tmp_path / 'copy-not-allowed.pdf'
+    with p.open() as doc:
+        page = doc.new_page(width=300, height=250)
+        page.insert_text((30, 45), 'Printing only')
+        doc.save(path, encryption=p.PDF_ENCRYPT_AES_256, owner_pw='test-owner',
+                 user_pw='', permissions=p.PDF_PERM_PRINT)
+    original = hashlib.sha256(path.read_bytes()).digest()
+    button, _, _ = _capture_button(window, capture_app)
+    assert button.isEnabled()
+    window.ws.open_replace(window.store.load(str(path)), str(path))
+    window.refresh()
+    capture_app.processEvents()
+    assert not window.capture_copy_action.isEnabled() and not window.capture_action.isEnabled()
+    assert not window.capture_menu.menuAction().isEnabled() and not button.isEnabled()
+
+    notices = []
+    monkeypatch.setattr(regioncapture.QMessageBox, 'information', lambda *args: notices.append(args[1:3]))
+    window.region_capture.begin(copy_only=True)
+    assert not window.region_capture.active and not previews
+    assert len(notices) == 1 and notices[0][0] == '文件保护' and notices[0][1]
+    assert QApplication.clipboard().image() == sentinel and not _hint_visible(window)
+    assert hashlib.sha256(path.read_bytes()).digest() == original

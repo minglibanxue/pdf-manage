@@ -1,13 +1,15 @@
 """Reader gestures, fit modes and editable images; all inputs are generated here."""
 import base64
 import io
+from types import SimpleNamespace
 
 import pymupdf as p
 import pytest
 from PIL import Image
-from PyQt6.QtCore import QEvent, QPoint, QPointF, QThreadPool, Qt
-from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QLineEdit
+from PyQt6.QtCore import QEvent, QObject, QPoint, QPointF, QThreadPool, Qt
+from PyQt6.QtGui import QImage
+from PyQt6.QtTest import QSignalSpy, QTest
+from PyQt6.QtWidgets import QApplication, QLineEdit, QMessageBox
 
 from app.pdfedits import apply_edits
 from app.pdfimages import IMAGE_SOURCE, fit_image, image_bounds, image_settings
@@ -136,6 +138,136 @@ def reader_window(reader_app, tmp_path):
     reader_app.processEvents()
 
 
+def test_review_image_menu_places_clipboard_bitmap_on_current_page(reader_window, monkeypatch):
+    win = reader_window
+    win.open_annotation_tools()
+    win.go_to_page(2)
+    before = tuple(win.ws.pages)
+    image = QImage.fromData(base64.b64decode(image_data(transparent=True)))
+    clipboard = SimpleNamespace(image=lambda: image)
+    monkeypatch.setattr(QApplication, 'clipboard', lambda: clipboard)
+    monkeypatch.setattr(QMessageBox, 'information', lambda *args: pytest.fail(args[-1]))
+
+    paste = win.annotation_tools.insert_image_button.defaultAction().menu().actions()[1]
+    paste.trigger()
+    tools = win.image_tools
+    assert tools.pending and tools.ref is before[1]
+    assert tuple(win.ws.pages) == before
+    QTest.keyClick(tools.view, Qt.Key.Key_Escape)
+    assert not tools.engaged and tuple(win.ws.pages) == before
+
+    paste.trigger()
+    assert tools.pending
+    clipboard.image = QImage
+    QTest.mouseClick(tools.view.viewport(), Qt.MouseButton.LeftButton,
+                     pos=tools.view.mapFromScene(tools.overlay.pos()))
+    assert len(win.ws.pages) == 2 and win.ws.pages[0] is before[0]
+    edit, = win.ws.pages[1].edits
+    assert edit.kind == 'image'
+    embedded = QImage.fromData(base64.b64decode(dict(edit.details)['image']))
+    assert embedded.pixelColor(0, 0).alpha() == 0
+    assert embedded.pixelColor(12, 8) == image.pixelColor(12, 8)
+
+    win.ws.undo_stack.undo()
+    paste.trigger()
+    assert tuple(win.ws.pages) == before and tools.pending is None
+
+
+def test_mosaic_strokes_then_image_do_not_replay_previous_masks(reader_window, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QFileDialog
+    from app import mosaic
+
+    win = reader_window
+    win.open_annotation_tools()
+    win._set_zoom(.8)
+    tools = win.annotation_tools
+    tools.tool.setCurrentIndex(tools.tool.findData('mosaic'))
+    view = win.preview_view
+    QTest.qWait(250)
+    view.verticalScrollBar().setValue(0)
+    path = tmp_path / 'insert.png'
+    path.write_bytes(base64.b64decode(image_data()))
+    monkeypatch.setattr(QFileDialog, 'getOpenFileName', lambda *args: (str(path), ''))
+    applied = []
+    original = mosaic.apply_mosaic
+
+    def track(page, edit):
+        applied.append(edit.points)
+        return original(page, edit)
+
+    monkeypatch.setattr(mosaic, 'apply_mosaic', track)
+    for y in (50, 65, 220):
+        start = view.page_rects[0].topLeft() + QPointF(20, y)
+        end = view.mapFromScene(start + QPointF(170, 30))
+        QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=view.mapFromScene(start))
+        QTest.mouseMove(view.viewport(), end)
+        QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=end)
+        QApplication.processEvents()
+    masks = win.ws.pages[0].edits
+    assert [e.kind for e in masks] == ['mosaic'] * 3
+    before = win._preview_image
+    tools.insert_image_action.trigger()
+    image = win.image_tools
+    QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=view.mapFromScene(image.overlay.pos()))
+    assert win.ws.pages[0].edits[-1].kind == 'image'
+    assert image.backdrop.pixmap().toImage() == before
+    placed = win.ws.pages[0]
+    # Re-selecting without a cached backdrop must hide just the stamp
+    # and leave the active draft available for the next edit.
+    _, backdrop = win.store.image_editor_preview(placed, image.identifier, win._preview_render_width())
+    assert backdrop == before
+    assert applied == [e.points for e in masks]
+    image.clear()
+    stamped = win.store.render_qimage(placed, 240)
+    assert stamped.pixelColor(120, 240).getRgb()[:3] == (240, 40, 30)
+    mask = mosaic.mosaic_edit((90, 200, 150, 270), style='solid')
+    assert tools.commit(mask)
+    covered = win.ws.pages[0]
+    assert applied == [e.points for e in masks] + [mask.points]
+    assert win.store.render_qimage(covered, 240).pixelColor(120, 240).value() == 0
+    win.ws.undo_stack.undo()
+    assert win.store.render_qimage(win.ws.pages[0], 240) == stamped
+    win.ws.undo_stack.redo()
+    assert win.ws.pages[0] is covered
+    target = tmp_path / 'covered.pdf'
+    win.store.write(win.ws.pages, str(target))
+    with p.open(target) as doc:
+        assert doc[0].get_pixmap().pixel(120, 240) == (0, 0, 0)
+        assert not list(doc[0].annots())
+        assert not doc[0].get_text().strip()
+        assert all(p.Pixmap(doc, xref).samples != bytes((240, 40, 30)) * (24 * 16)
+                   for xref in image_xrefs(doc))
+
+
+def test_mosaic_displays_one_frame_and_keeps_detail_for_non_native_zoom(reader_window, monkeypatch):
+    from app.mosaic import mosaic_edit
+
+    win = reader_window
+    win.open_annotation_tools()
+    win._set_zoom(1.25)
+    view = win.preview_view
+    view.verticalScrollBar().setValue(0)
+    QTest.qWait(250)
+    frames = []
+    show = view.set_photo
+
+    def record(pix, *args):
+        frames.append(pix.width())
+        show(pix, *args)
+
+    monkeypatch.setattr(view, 'set_photo', record)
+    assert win.annotation_tools.commit(mosaic_edit((20, 45, 190, 75)))
+    assert frames == [win._preview_render_width()]
+    win._request_detail(cached_only=True)
+    assert not win._detail_timer.isActive()
+
+    # A lower density preview still needs the pending sharp render.
+    win._preview_image = win._preview_image.scaledToWidth(frames[0] // 2)
+    win._detail_timer.start()
+    win._request_detail(cached_only=True)
+    assert win._detail_timer.isActive()
+
+
 def test_fit_modes_show_whole_page_and_preserve_manual_scale(reader_window, reader_app):
     win = reader_window
     for number in (1, 2):
@@ -147,6 +279,7 @@ def test_fit_modes_show_whole_page_and_preserve_manual_scale(reader_window, read
         win._reading_scrolled()
         assert win.ws.preview_index() == number - 1
     win.zoom_fit()
+    win._zoom_animation.setCurrentTime(win._zoom_animation.duration())
     assert win._zoom_mode == 'width'
     assert win.preview_view.transform().m11() * rect.width() == pytest.approx(
         win.preview_view.viewport().width() - 24, abs=2)
@@ -175,6 +308,70 @@ def test_space_drag_keeps_working_after_space_release(reader_window, reader_app)
     assert view.verticalScrollBar().value() > previous
     QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=origin - QPoint(20, 40))
     assert not win.reader_interaction.panning
+
+
+@pytest.mark.parametrize('space', [False, True], ids=['alt', 'space'])
+def test_short_pan_moves_on_first_pixel_and_reuses_painted_page(reader_window, reader_app, space):
+    from test_reading_stability import settle
+
+    win = reader_window
+    view = win.preview_view
+    canvas = view.viewport()
+    win._set_zoom(4)
+    view.setFocus()
+    settle(win, reader_app)
+    position = canvas.rect().center()
+    painted = []
+
+    class PaintObserver(QObject):
+        def eventFilter(self, watched, event):
+            if event.type() == QEvent.Type.Paint:
+                painted.append(event.region())
+            return False
+
+    observer = PaintObserver()
+    canvas.installEventFilter(observer)
+    modifier = Qt.KeyboardModifier.NoModifier if space else Qt.KeyboardModifier.AltModifier
+    if space:
+        QTest.keyPress(view, Qt.Key.Key_Space)
+    QTest.mousePress(canvas, Qt.MouseButton.LeftButton, modifier, position)
+    reader_app.processEvents()
+    painted.clear()
+    notifications = QSignalSpy(view.view_changed)
+    anchor = view.mapFromScene(QPointF(0, 0))
+    controls = (win.immersive.edge.pos(), win.reading_orb.pos())
+    step = QPoint(-1, -1)
+    QTest.mouseMove(canvas, position + step)
+    try:
+        assert view.mapFromScene(QPointF(0, 0)) == anchor + step
+        assert len(notifications) == 1
+        reader_app.processEvents()
+        assert (win.immersive.edge.pos(), win.reading_orb.pos()) == controls
+        assert painted
+        if canvas.devicePixelRatioF().is_integer():
+            assert not any(region.contains(position) for region in painted)
+    finally:
+        QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, modifier, position + step)
+        if space:
+            QTest.keyRelease(view, Qt.Key.Key_Space)
+
+
+def test_pan_reverses_on_first_pixel_at_page_edge(reader_window):
+    view = reader_window.preview_view
+    reader_window._set_zoom(4)
+    bar = view.verticalScrollBar()
+    bar.setValue(bar.minimum())
+    canvas = view.viewport()
+    start = canvas.rect().center()
+    beyond = start + QPoint(0, 30)
+    QTest.mousePress(canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.AltModifier, start)
+    try:
+        QTest.mouseMove(canvas, beyond)
+        assert bar.value() == bar.minimum()
+        QTest.mouseMove(canvas, beyond - QPoint(0, 1))
+        assert bar.value() == bar.minimum() + 1
+    finally:
+        QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=beyond - QPoint(0, 1))
 
 
 def test_canvas_space_does_not_steal_text_editor_input(reader_window, reader_app):

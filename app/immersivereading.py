@@ -1,6 +1,7 @@
 """Reader sidebar overlay and reversible full-screen presentation."""
+from app.i18n import tr, mark_text
 from PyQt6.QtCore import QEvent, QObject, QPoint, QPropertyAnimation, QEasingCurve, QSize, QTimer, Qt
-from PyQt6.QtGui import QAction, QCursor, QKeySequence, QRegion
+from PyQt6.QtGui import QAction, QCursor, QRegion
 from PyQt6.QtWidgets import QApplication, QHBoxLayout, QStyle, QToolButton, QWidget
 
 from app.icons import toolbar_icon
@@ -16,17 +17,24 @@ class ImmersiveReading(QObject):
         self.surface = host.preview_stack
         self.expanded = False
         self.fullscreen = False
+        self.borderless = False
+        self._borderless_chrome = []
         self._keyboard_reveal = False
         self._syncing_visibility = False
+        self._page_dragging = False
         self._document = None
         self._saved_chrome = []
-        self._split_sizes = host.reader_split.sizes()
+        try:
+            self._preferred_width = max(0, host._window_settings.value('reading/sidebarWidth', 0, type=int))
+        except (TypeError, ValueError):
+            self._preferred_width = 0
+        host.reader_split.splitterMoved.connect(self._remember_width)
         self.overlay = QWidget(self.surface)
         self.overlay.hide()
         self.edge = QToolButton(self.surface)
         self.edge.setObjectName('readerSidebarHandle')
-        self.edge.setAccessibleName('展开页面与大纲侧栏')
-        self.edge.setToolTip('页面与大纲侧栏 (F8)')
+        self.edge.setAccessibleName(tr('展开页面与大纲侧栏'))
+        self.edge.setToolTip(host.shortcut_manager.hint('view.pages', tr('页面与大纲侧栏')))
         self.edge.setFixedSize(28, 42)
         self.edge.setIconSize(QSize(16, 16))
         self.edge.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -43,10 +51,10 @@ class ImmersiveReading(QObject):
             QToolButton#readerSidebarHandle:focus { border-color: #0F766E; }
         ''')
         self.edge.clicked.connect(lambda: self._toggle())
-        self.auto_action = QAction('侧栏自动隐藏', host)
+        self.auto_action = QAction(tr('侧栏自动隐藏'), host)
         self.auto_action.setCheckable(True)
         self.auto_action.setChecked(True)
-        self.auto_action.setToolTip('触碰左侧边缘展开；取消勾选可固定侧栏')
+        self.auto_action.setToolTip(tr('触碰左侧边缘展开；取消勾选可固定侧栏，下次打开沿用选择'))
         self.auto_action.toggled.connect(self._change_auto)
         header = QWidget(self.panel)
         header_layout = QHBoxLayout(header)
@@ -57,10 +65,10 @@ class ImmersiveReading(QObject):
         header_layout.addWidget(host.sidebar_mode, 1)
         self.pin = QToolButton(header)
         self.pin.setObjectName('readerSidebarPin')
-        self.pin.setText('固定')
+        self.pin.setText(tr('固定'))
         self.pin.setCheckable(True)
         self.pin.setFixedSize(44, 28)
-        self.pin.setAccessibleName('固定页面与大纲侧栏')
+        self.pin.setAccessibleName(tr('固定页面与大纲侧栏'))
         self.pin.setCursor(Qt.CursorShape.PointingHandCursor)
         set_theme_style(self.pin, '''
             QToolButton#readerSidebarPin {
@@ -74,14 +82,18 @@ class ImmersiveReading(QObject):
         self.pin.toggled.connect(lambda fixed: self.auto_action.setChecked(not fixed))
         header_layout.addWidget(self.pin)
         self.panel.layout().insertWidget(0, header)
-        self.fullscreen_action = QAction('全屏阅读', host)
+        self.fullscreen_action = QAction(tr('全屏阅读'), host)
         self.fullscreen_action.setCheckable(True)
-        self.fullscreen_action.setShortcut(QKeySequence('F11'))
         self.fullscreen_action.toggled.connect(self.set_fullscreen)
         host.addAction(self.fullscreen_action)
+        self.borderless_action = QAction(tr('无边框模式'), host)
+        self.borderless_action.setCheckable(True)
+        self.borderless_action.setToolTip(tr('只显示页面，页面外背景跟随纸面颜色；按 Esc 退出'))
+        self.borderless_action.toggled.connect(self.set_borderless)
+        host.addAction(self.borderless_action)
         self.exit_button = QToolButton(self.surface)
-        self.exit_button.setText('退出全屏 (F11)')
-        self.exit_button.setAccessibleName('退出全屏阅读')
+        self.exit_button.setText(host.shortcut_manager.hint('view.fullscreen', tr('退出全屏')))
+        self.exit_button.setAccessibleName(tr('退出全屏阅读'))
         self.exit_button.clicked.connect(lambda: self.fullscreen_action.setChecked(False))
         self.exit_button.hide()
         self.animation = QPropertyAnimation(self.panel, b'pos', self)
@@ -104,6 +116,28 @@ class ImmersiveReading(QObject):
         host.act_pages.toggled.connect(self.request_visible)
         QApplication.instance().installEventFilter(self)
         self._change_auto(True)
+        # Only explicit choices persist; full-screen temporarily changes this action.
+        self.auto_action.triggered.connect(self._remember_auto)
+        self.pin.clicked.connect(lambda fixed: self._remember_auto(not fixed))
+
+    def _remember_auto(self, enabled):
+        if self.fullscreen:
+            self._auto = enabled
+            self._pages_visible = not enabled
+        self.host._window_settings.setValue('reading/sidebarAutoHide', enabled)
+        self.host._window_settings.sync()
+
+    def _remember_width(self, _position, index):
+        if index == 1 and self.panel.isVisible() and self.host.reader_split.widget(0) is self.panel:
+            width = self.host.reader_split.sizes()[0]
+            if width > 0:
+                self._preferred_width = width
+                self.host._window_settings.setValue('reading/sidebarWidth', width)
+
+    def reset_width(self):
+        self.host._window_settings.remove('reading/sidebarWidth')
+        self._preferred_width = 0
+        self._position()
 
     def _change_auto(self, enabled):
         self.animation.stop()
@@ -115,29 +149,58 @@ class ImmersiveReading(QObject):
         self.pin.blockSignals(True)
         self.pin.setChecked(not enabled)
         self.pin.blockSignals(False)
-        self.pin.setToolTip('取消固定，回到正文后自动收起' if not enabled else '固定侧栏，阅读时保持展开')
+        self.pin.setToolTip(tr('取消固定，回到正文后自动收起；下次打开沿用选择') if not enabled
+                            else tr('固定侧栏，阅读时保持展开；下次打开沿用选择'))
         if enabled:
-            self._split_sizes = self.host.reader_split.sizes()
             self.panel.setParent(self.overlay)
             self._position()
         else:
-            self.host.reader_split.insertWidget(0, self.panel)
-            sizes = self._split_sizes
-            if not sizes or sizes[0] < 40:
-                sizes = [self.overlay.width(), max(200, self.host.reader_split.width() - self.overlay.width())]
-            self.host.reader_split.setSizes(sizes)
+            split = self.host.reader_split
+            sizes = split.sizes()
+            sizes[0] = max(1, sizes[0])  # Keep the reading area open during startup layout.
+            split.insertWidget(0, self.panel)
+            split.setSizes([self._preferred_width or self.overlay.width(), *sizes])
             self.host.act_pages.setChecked(True)
         self.sync()
         self._sync_pages_action()
         self.host._thumb_timer.start(0)
 
     def _available(self):
-        return bool(self.host.ws.pages) and self.host.stack.currentIndex() == 0
+        return (bool(self.host.ws.pages) or self._page_dragging) and self.host.stack.currentIndex() == 0
+
+    def begin_page_drag(self):
+        self._page_dragging = True
+        self.reveal()
+        self.hide_timer.stop()
+
+    def end_page_drag(self):
+        self._page_dragging = False
+        if not self._active:
+            return
+        self.sync()
+        if self.auto_action.isChecked() and self.expanded:
+            self.hide_timer.start()
 
     def sync(self, *_):
         if not self._active or self._syncing_visibility:
             return
         available = self._available()
+        self.borderless_action.setEnabled(bool(self.host.ws.pages))
+        if self.borderless:
+            if not self.host.ws.pages:
+                self.set_borderless(False)
+                return
+            self.overlay.hide()
+            self.panel.hide()
+            self.edge.hide()
+            self.exit_button.hide()
+            for widget, _ in self._borderless_chrome:
+                widget.hide()
+            translation = getattr(self.host, '_translation', None)
+            if translation is not None:
+                translation.mini_bar.hide()
+                translation.set_panel_visible(self.host.act_translation.isChecked())
+            return
         document = (id(self.host.ws.pages), self.host.ws.path)
         if document != self._document or not available:
             self.collapse(animate=False)
@@ -150,11 +213,16 @@ class ImmersiveReading(QObject):
         if self.fullscreen:
             for widget, _ in self._saved_chrome:
                 widget.hide()
+        translation = getattr(self.host, '_translation', None)
+        if translation is not None:
+            if self.fullscreen:
+                translation.mini_bar.hide()
+            translation.set_panel_visible(self.host.act_translation.isChecked())
         self._position()
         self._edge_icon()
 
     def request_visible(self, on):
-        if self._syncing_visibility:
+        if self._syncing_visibility or self.borderless:
             return
         if self.auto_action.isChecked():
             self.reveal(keyboard=True) if on else self.collapse()
@@ -175,7 +243,7 @@ class ImmersiveReading(QObject):
         self.exit_button.move(max(0, self.surface.width() - self.exit_button.width() - 12), 8)
         self.exit_button.raise_()
         if self.auto_action.isChecked():
-            width = min(300, max(180, self.surface.width() - 48))
+            width = min(self._preferred_width or 300, max(180, self.surface.width() - 48))
             changed = self.overlay.width() != width or self.overlay.height() != self.surface.height()
             running = self.animation.state() == QPropertyAnimation.State.Running
             progress = 1 + self.panel.x() / max(1, self.overlay.width())
@@ -200,8 +268,13 @@ class ImmersiveReading(QObject):
 
     def _edge_icon(self):
         self.edge.setIcon(toolbar_icon('chevron-left' if self.expanded else 'panel-left', size=16))
-        self.edge.setAccessibleName('收起页面与大纲侧栏' if self.expanded else '展开页面与大纲侧栏')
-        self.edge.setToolTip('收起侧栏 (F8)' if self.expanded else '页面与大纲侧栏 (F8)')
+        self.edge.setAccessibleName(tr('收起页面与大纲侧栏') if self.expanded else tr('展开页面与大纲侧栏'))
+        self.sync_shortcut_hints()
+
+    def sync_shortcut_hints(self):
+        manager = self.host.shortcut_manager
+        self.edge.setToolTip(manager.hint('view.pages', tr('收起侧栏') if self.expanded else tr('页面与大纲侧栏')))
+        self.exit_button.setText(manager.hint('view.fullscreen', tr('退出全屏')))
 
     def _toggle(self, *, keyboard=False):
         self.collapse() if self.expanded else self.reveal(keyboard=keyboard)
@@ -236,7 +309,7 @@ class ImmersiveReading(QObject):
             self._finished()
 
     def reveal(self, *, keyboard=False):
-        if not self._active or not self._available():
+        if not self._active or not self._available() or self.borderless:
             return
         if not self.auto_action.isChecked():
             self.host.act_pages.setChecked(True)
@@ -270,6 +343,9 @@ class ImmersiveReading(QObject):
         self.hide_timer.start()
 
     def collapse(self, *, animate=True):
+        # A native page drag can leave/deactivate this window and switch documents.
+        if self._page_dragging and self._available() and not self.borderless:
+            return
         self.hide_timer.stop()
         self.reveal_timer.stop()
         if not self.expanded and animate:
@@ -290,8 +366,10 @@ class ImmersiveReading(QObject):
             return
         focus = QApplication.focusWidget()
         point = QCursor.pos()
+        outline = getattr(self.host, 'outline_panel', None)
         interacting = (QApplication.activePopupWidget() or QApplication.activeModalWidget()
                        or QApplication.mouseButtons()
+                       or (outline is not None and outline.has_name_edit_focus())
                        or (self._keyboard_reveal and (focus is self.panel
                            or (focus and self.panel.isAncestorOf(focus))))
                        or self.panel.rect().contains(self.panel.mapFromGlobal(point))
@@ -301,9 +379,62 @@ class ImmersiveReading(QObject):
         else:
             self.collapse()
 
+    def set_borderless(self, enabled, *, fit_width=True):
+        if enabled == self.borderless:
+            self.borderless_action.setChecked(enabled)
+            return
+        host = self.host
+        if enabled and (not host.ws.pages or host._saving or getattr(host, '_task_dialog', None)):
+            self.borderless_action.setChecked(False)
+            return
+        if enabled:
+            tools = getattr(host, 'annotation_tools', None)
+            if tools is not None and tools.deactivate() is False:
+                self.borderless_action.setChecked(False)
+                return
+            self._borderless_mode = host.stack.currentIndex()
+            self._borderless_pages = host.act_pages.isChecked()
+            self._borderless_split = host.reader_split.sizes()
+            widgets = [host.menuWidget(), host.workbench_bar, host.tab_bar, host.statusBar(),
+                       host.tools_panel, host.navigation_bar, host.banner, host.search_bar]
+            self._borderless_chrome = [(widget, not widget.isHidden()) for widget in widgets]
+        self.borderless = enabled
+        if enabled:
+            self.collapse(animate=False)
+            translation = getattr(host, '_translation', None)
+            if translation is not None:
+                translation.mini_bar.hide()
+                translation.region_tool.cancel()
+                translation.set_panel_visible(False)
+        host.preview_view.set_borderless(enabled)
+        host.setProperty('borderlessReader', enabled)
+        frame = host.reader_frame
+        frame.setProperty('borderlessReader', enabled)
+        # Reapply inherited QSS so the reader frame also drops its cached border margins.
+        host.setStyleSheet(host.styleSheet())
+        if enabled:
+            host.stack.setCurrentIndex(0)
+        else:
+            for widget, visible in self._borderless_chrome:
+                widget.setVisible(visible)
+            self._borderless_chrome = []
+            host.act_pages.setChecked(self._borderless_pages)
+            host.stack.setCurrentIndex(self._borderless_mode)
+            host.reader_split.setSizes(self._borderless_split)
+            host._sync_tab_bar()
+        self.borderless_action.setChecked(enabled)
+        self.sync()
+        if enabled and fit_width:
+            host._set_zoom_mode('width')
+        host.reading_orb.sync()
+        (host.arrange_view if host._in_arrange() else host.preview_view).setFocus()
+
     def set_fullscreen(self, enabled):
         if enabled == self.fullscreen:
             return
+        borderless = self.borderless
+        if borderless:
+            self.set_borderless(False)
         host = self.host
         self.fullscreen = enabled
         self.collapse(animate=False)
@@ -314,8 +445,13 @@ class ImmersiveReading(QObject):
             self._mode = host.stack.currentIndex()
             self._auto = self.auto_action.isChecked()
             self._pages_visible = host.act_pages.isChecked()
-            widgets = (host.menuWidget(), host.workbench_bar, host.tab_bar, host.statusBar(), host.tools_panel)
+            widgets = [host.menuWidget(), host.workbench_bar, host.tab_bar, host.statusBar(), host.tools_panel]
             self._saved_chrome = [(widget, not widget.isHidden()) for widget in widgets]
+            translation = getattr(host, '_translation', None)
+            if translation is not None:
+                translation.mini_bar.hide()
+                translation.region_tool.cancel()
+                translation.set_panel_visible(False)
             host.stack.setCurrentIndex(0)
             self.auto_action.setChecked(True)
             for widget, _ in self._saved_chrome:
@@ -335,6 +471,11 @@ class ImmersiveReading(QObject):
             self._saved_chrome = []
         self.fullscreen_action.setChecked(enabled)
         self.sync()
+        if enabled:
+            host._set_zoom_mode('width')
+        if borderless:
+            # Returning from F11 restores the existing borderless session, including manual zoom.
+            self.set_borderless(True, fit_width=False)
 
     def eventFilter(self, watched, event):
         if not self._active:

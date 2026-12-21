@@ -2,7 +2,9 @@
 /*
 !/.gitignore
 !/.gitattributes
+!/AGENTS.md
 !/README.md
+!/README.zh-CN.md
 !/CHANGELOG.md
 !/LICENSE
 !/requirements.txt
@@ -10,9 +12,7 @@
 !/pdf-manage.spec
 !/run.py
 !/run.pyw
-!/run.bat
 !/build.bat
-!/build_setup.bat
 !/app/
 !/tests/
 !/packaging/
@@ -21,14 +21,18 @@
 /.github/**
 !/.github/workflows/
 !/.github/workflows/ocr.yml
+!/.github/workflows/gitee-release.yml
+!/.github/workflows/repo-lint.yml
 
 # 应用源码与经过检查的图标。私人赞赏码暂留本机。
 /app/**
 !/app/**/
 !/app/**/*.py
+!/app/locales/*.json
 !/app/README.md
 !/app/assets/app.png
 !/app/assets/pdf.svg
+!/app/assets/quickstart/*.png
 
 # 测试只入库代码，样例文档由测试自行生成。
 /tests/**
@@ -47,21 +51,17 @@
 
 # 对外维护说明；旧开发记录、验收记录和截图留在本机。
 /docs/**
+!/docs/features.html
 !/docs/USAGE.md
 !/docs/DEVELOPMENT.md
+!/docs/LOCALIZATION.md
 !/docs/REPOSITORY.md
-!/docs/ACCEPTANCE.md
 !/docs/COMPRESSION.md
+!/docs/PDFCOMPARE.md
 !/docs/OCR.md
-!/docs/DOCUMENT_LAYOUT_PLAN.md
-!/docs/RELEASE_REVIEW_0_4.md
-!/docs/issues.md
 !/docs/images/
-!/docs/images/reading.png
-!/docs/images/arrange.png
-!/docs/images/OCR导出效果图01.png
-!/docs/images/OCR导出效果图02.png
-!/docs/images/OCR导出效果图03.png
+!/docs/images/feature-map.svg
+!/docs/images/feature-map-en.svg
 
 # 依赖、缓存、本机配置和产物，任何目录均不入库。
 __pycache__/
@@ -105,6 +105,7 @@ dist/
 dist-installer/
 dist-ocr*/
 build/
+/Data/
 credentials*
 
 # 真实业务文档和数据导出不作为源文件。
@@ -118,3 +119,5 @@ credentials*
 Thumbs.db
 Desktop.ini
 .DS_Store
+docs/MICROSOFT_STORE_PUBLISHING.md
+.alma-snapshots

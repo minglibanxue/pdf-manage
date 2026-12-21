@@ -1,26 +1,28 @@
 # 离线 OCR 增强功能
 
-纸序 PDF 0.4 系列支持通过独立增强包在 Windows x64 CPU 上识别扫描件。
+纸序 PDF 支持通过独立增强包在 Windows x64 CPU 上识别扫描件。
 基础程序不包含 OCR 模型和推理库，未安装增强包时其余功能正常使用。
 
 ## 安装与使用
 
-1. 首次使用时获取兼容的 `ZhiXuPDF-OCR-win-x64.zip`；已经安装的兼容组件可以继续使用。
-2. 打开“扫描 → 文字识别（OCR）”，选择“安装本地 OCR 增强包”；PDF 转 Word 窗口也提供安装入口。
-3. 选择当前页、全部页面或指定页码，默认跳过已有有效文字的页面，生成新的 `_OCR.pdf`。
-4. 打开识别副本后，使用 Ctrl+F 搜索或拖动框选、Ctrl+C 复制。金额、编号和特殊符号请核对原件。
+1. 在“工具 → 文字识别（OCR）”或“帮助与关于 → 操作指南”第 6 页优先点“GitHub 下载”。安装版和绿色版下载失败时会尝试 Gitee，校验完成后由你选择安装位置。商店版在浏览器中下载，GitHub 访问不便时点旁边的“Gitee 下载”。已有兼容增强包可从第 3 步开始。
+2. 如果已有官方 `ZhiXuPDF-OCR-win-x64.zip`，在指南首页或第 6 页点“导入 OCR 增强包…”，选中 ZIP，确认目录后点“安装到此位置”。文字识别和 PDF 转 Word 窗口也提供本地安装入口。
+3. 打开扫描 PDF，点“工具 → 文字识别（OCR）”。多选时会优先使用所选页，也可以改为当前页、全部页面或指定页码。确认副本的保存位置，再点“开始识别”。默认跳过已有文字的页面，输出文件名以 `_OCR.pdf` 结尾。
+
+已有组件时，点“管理组件”可查看路径、下载或重新安装。全文查找显示“无文字层”且文件允许识别时，可点“识别文字”。完成后点“打开并继续查找”，在副本里继续查找原关键词。
+4. 点“打开识别后的 PDF”，用 Ctrl+F 搜索，或选中文字后按 Ctrl+C 复制。金额、编号和特殊符号请核对原件。
 
 默认安装目录为 `%LOCALAPPDATA%/ZhiXuPDF/ocr/`，安装窗口显示完整路径并允许选择其他磁盘。
 安装目录、中文用户名和增强包文件名可以包含中文及空格。目录层级过深时，展开后的组件文件可能超出 Windows 路径长度限制；安装或迁移会在写入组件前提示选择较短的位置，例如在“选择位置”中选择 `D:\软件`，无需修改中文名称或系统设置。
 下载不完整的 ZIP 会提示重新下载；系统写入失败时会显示安装位置和具体原因，便于核对权限、磁盘空间或文件占用。
-不需要用户安装 Python、配置环境变量或联网下载。
+使用离线 ZIP 安装时，识别可全程断网，也无需安装 Python 或配置环境变量。
 清单校验 OCR 协议、平台、运行库版本、路径及全部文件；重装保留上一份组件备份。
 增强包独立维护，不随主程序版本号升级。已有包的接口、模型和依赖仍兼容时，保持原包和原版本，无需重新下载安装；确需更新组件时会在发布说明中明确告知。`app_series` 仅保留历史构建信息，不限制主程序系列。
 已有 PDF 中的错误识别文字不会随着软件升级自行改变，应从原扫描 PDF 重新识别。
 
 ## 文件位置与空间管理
 
-从“文件 → 存储管理”查看位置、统计用量、打开目录和更改保存位置；OCR 窗口也提供“存储位置”入口。
+从“文件 → 应用设置 → 存储管理”查看位置、统计用量、打开目录和更改保存位置；OCR 窗口也提供“存储位置”入口。
 选择 OCR 或缓存所在文件夹后，程序在其中建立 `ZhiXuPDF/ocr` 或 `ZhiXuPDF/cache`，实际完整路径会显示在窗口中。
 
 | 内容 | 默认位置与生命周期 |
@@ -47,22 +49,23 @@ OCR 与缓存使用独立目录，输出不得保存在缓存目录内。
 
 ## 文档导出
 
-- PDF 转 Word：扫描页在任务临时目录中自动补识别；已有 OCR 文本直接生成可编辑 DOCX，无需 Word。OCR 和表单页面优先按原页定位文字、表格和图片，普通正文保留段落结构。
+- PDF 转 Word 默认选“自动排版”。正文和表格可连续编辑并自动分页，标题、分栏、插图和印章参照原稿排版。无法分离的局部图文保留为图片，结果会提示原 PDF 页码。缺少文字的扫描页会先在临时副本中识别。
+- 在“更多选项”选择“保留原版式”后，可勾选“增强扫描版式”。遇到电子文字和扫描图片混在同一页时，已存在的文字继续保留，图片内缺少文字的区域用已安装的离线组件补识别。能确认行列和文字位置的有线表及规则弱线表会成为可填写的 Word 表格。无法确认的区域保留为原图，并提示核对原 PDF 页码。
 - 普通电子 PDF 重排、Word 转 PDF：使用本机 Microsoft Word；PDF 原生导入要求 Word 2013 或更高版本。
 - PDF 转 TXT：保留阅读顺序、自然段和表格制表符，不包含字体或边框。
-- PDF 转 Excel：可选“全部内容（按页导出）”与“仅表格”。全部内容保留正文、表格、图片和无表格页面；表格仍保留数值格式与合并结构。未完成 OCR 的扫描页保留图像，先 OCR 后才能编辑文字。
+- PDF 转 Excel 默认选“全部内容（按页导出）”。每页一张工作表，保留文字、表格和图片。未设置自定义导出目录时，保存窗口打开当前用户的“下载”文件夹。同一张表的表头统一加粗，数据行统一字体、字号和行高。编号保留前导零，金额、日期和百分比保留相应类型。单张明细表有明确列名时可直接筛选。也可选择“文字和表格”或“仅表格”。扫描正文需先完成 OCR 才能编辑。
 
-可编辑导出恢复自然段、缩进、原生分栏、表格、重复页眉页脚和可确认的图像区域。
+可编辑 Word 导出恢复自然段、缩进、分栏、表格和重复页眉页脚。
 Word 定位版式适合保留扫描表单外观，新增较长内容时可能需要调整文字框或表格尺寸；Excel 全部内容按阅读顺序组织，压缩空白，不承诺像素一致的页面外观。
-Word/Excel 在任务私有文档中统一页面显示方向、正文方向和表格坐标，并保留原裁剪区域；全内容工作表按共用 XY 网格放置，同一行的字段保持从左至右，不逐块追加成竖向列表。
-确认的扫描背景颜色重建为目标文字框或单元格底纹；保留残余边框、印章与插图，避免底图遮住已导出的文字。无法确认的背景及复杂手写仍需核对。
+Word 和 Excel 在临时文档中统一页面、文字和表格的方向，并保留原裁剪区域。Excel 的“全部内容”以真实行列组织已识别的表格，同时保留页面上可确认的图片。
+确认的扫描背景颜色可用于文字和单元格底纹。“保留原版式”还会保留残余边框、印章与插图。复杂手写内容仍需核对。
 严重倾斜、透视、手写、不规则表格及任意复杂版面的精确外观恢复尚未验收。
-具体算法与边界见 [文档导出优化方案](DOCUMENT_LAYOUT_PLAN.md)。
 
 ## 文件保护
 
 始终保留源 PDF。识别使用独立文档和 CPU 推理进程；临时文件校验后提交，取消不留下不完整的最终输出。
-未保存修改须先保存，源文件在任务中变化时不提交结果；签名文件及权限不足的文档被拒绝。
+有未保存的修改时，先保存或另存副本。识别期间源文件发生变化时，不提交结果。
+识别需要修改页面内容和复制权限。能识别签名结构且权限足够时，可以生成 OCR 副本。原件保留，副本不含原数字签名。无法确认签名结构时，不能生成 OCR 副本。
 识别副本保留密码加密设置；Word/TXT 导出加密文件需先另存获授权的解密副本。
 表格不能承载全部文字时，导出器保留文字和图像并提示结构降级，不静默丢失内容。
 
@@ -82,7 +85,7 @@ Word 排版与 Excel 组织参考 [Adobe 的文字流与页面版式说明](http
 ```powershell
 python -m pip install -r packaging/requirements-build.txt
 python -m pip install --target build/ocr-deps -r packaging/requirements-ocr.txt
-python packaging/build_ocr.py --deps build/ocr-deps --download-models --output dist-ocr/v0.4.0
+python packaging/build_ocr.py --deps build/ocr-deps --download-models --output dist-ocr/local-build
 ```
 
 首次构建模型显式联网下载；已有经过校验的 `build/ocr-models` 时去掉 `--download-models`。
@@ -95,42 +98,11 @@ python packaging/build_ocr.py --deps build/ocr-deps --download-models --output d
 ```powershell
 $env:QT_QPA_PLATFORM='offscreen'
 python -m pytest -q --basetemp build/tests-release --junitxml=build/regressions.xml
-python packaging/ocr_poc.py --runtime dist-ocr/v0.4.0/package --output build/poc-release
-python packaging/verify_exe.py --run-runtime --ocr-runtime dist-ocr/v0.4.0/package
-python packaging/measure_ocr.py --base dist/ZhiXuPDF --ocr dist-ocr/v0.4.0 --report build/ocr-size-report.json
+python packaging/ocr_poc.py --runtime dist-ocr/local-build/package --output build/poc-release
+python packaging/verify_exe.py --run-runtime --ocr-runtime dist-ocr/local-build/package
+python packaging/measure_ocr.py --base dist/ZhiXuPDF --ocr dist-ocr/local-build --report build/ocr-size-report.json
 ```
 
-## 当前验收范围
+## 验证范围
 
-已核验合成文档的中文提取、搜索、复制、150/200/300 DPI、页面旋转与裁剪、取消、签名/权限/加密、独立安装、原件保护。
-九页实际模型 PoC 为八页识别、一页跳过、零失败，原搜索 UI 命中八处，页面渲染一致。
-获授权单份办公样本的两张表格、TXT/Word/Excel 和关键金额交叉核验通过，实际 Word 16.0 渲染为一页，原件哈希不变；用户确认最新版正常。
-另有独立双栏、三页页眉页脚和扫描插图通过实际 Word 互操作。
-
-上述结果不能作为 30 页真实办公测试集的 CER 结论。固定目标硬件、Windows 10、真实打印与安装/卸载仍需补齐。
-首次合成性能记录为十页 46.250 秒、一百页 375.391 秒，观测工作集约 0.9～1.0 GiB；不作为所有机器的性能承诺。
-模型压缩大小不代表完整增强包大小，发行体积以同时生成的测量报告为准。
-
-## 增强包体积优化
-
-在模型、字典、OCR 参数和核心计算 DLL 不变的前提下，精简了未调用的视频插件、
-可选图像编解码/字体显示组件、网络 TLS 组件及其他推理后端，并对相同 DLL 去重。
-保留 NumPy、Shapely 自身的库目录及全部许可说明；ZIP 仍采用通用 Deflate 格式，压缩级别提高到 9。
-
-| 体积 | 原包 | 精简包 | 减少 |
-| --- | --- | --- | --- |
-| ZIP | 120.10 MiB | 91.48 MiB | 23.83% |
-| 解压目录 | 275.20 MiB | 202.16 MiB | 26.54% |
-
-九页合成文档及一页获授权原稿的新旧包对照中，文字、包围盒、多边形和置信度逐项完全一致。
-模型与核心计算二进制校验值相同；精简 ZIP 实际安装、九页模型 PoC 和现有 0.4.0 基础程序的十项联合运行检查通过。
-这证明当前验证范围内的输出一致，不作为任意输入的准确率承诺。
-已有 0.4 系列主程序可直接安装精简包。组件更新仍保留旧安装备份，历史备份不计入当前组件目录的体积。
-本机对照记录位于 `build/ocr-slim-validation/`，不加入 Git。
-
-DLL 目录收集依据 [PyInstaller hooks 说明](https://pyinstaller.org/en/latest/hooks.html)；
-视频插件用途见 [OpenCV 官方仓库说明](https://github.com/opencv/opencv-python/issues/353)。
-
-资料：[RapidOCR 使用说明](https://rapidai.github.io/RapidOCRDocs/main/install_usage/rapidocr/usage/)、
-[固定模型清单](https://github.com/RapidAI/RapidOCR/blob/v3.9.2/python/rapidocr/default_models.yaml)、
-[PyMuPDF 文字接口](https://pymupdf.readthedocs.io/en/latest/page.html)。
+发布候选包需要检查安装、原件保护、搜索复制和实际模型识别。Word 或 Excel 导出涉及版式和字段时，应检查实际编辑器中的页数、行列、金额与可编辑性。压缩后的正式体积见对应构建的测量报告。

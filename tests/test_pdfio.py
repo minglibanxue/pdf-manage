@@ -6,7 +6,7 @@ import pymupdf
 import pytest
 from PyQt6.QtWidgets import QApplication
 
-from app.pdfio import NeedPassword, PdfError, PdfStore, apply_output_conflicts, is_encrypted_file
+from app.pdfio import NeedPassword, PdfError, PdfRecoveryError, PdfStore, apply_output_conflicts, is_encrypted_file
 from app.workspace import Workspace, parse_range_segments
 
 
@@ -25,6 +25,149 @@ def _make_pdf(path: str, n: int, label: str) -> None:
     doc.close()
 
 
+@pytest.fixture
+def late_repair_source(tmp_path, request):
+    source = tmp_path / "source.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((40, 80), "Original page")
+        old = page.add_text_annot((40, 100), "Before editing")
+        old_id = old.info["id"]
+        private = doc.get_new_xref()
+        doc.update_object(private, "<< /Label (example) >>")
+        doc.xref_set_key(doc.pdf_catalog(), "PrivateInfo", f"{private} 0 R")
+        password = getattr(request, "param", None)
+        encryption = dict(encryption=pymupdf.PDF_ENCRYPT_AES_256,
+                          permissions=pymupdf.PDF_PERM_ANNOTATE | pymupdf.PDF_PERM_MODIFY,
+                          owner_pw="owner", user_pw=password) if password else {}
+        raw = doc.tobytes(**encryption)
+    # A reachable object is only loaded when the writer visits the whole file.
+    offset = raw.index(f"{private} 0 obj".encode())
+    entry = f"{offset:010d} 00000 n".encode()
+    assert raw.count(entry) == 1
+    source.write_bytes(raw.replace(entry, b"0000000009 00000 n"))
+    return source, old_id, password
+
+
+@pytest.mark.parametrize("late_repair_source", [None, "reader"], indirect=True)
+def test_save_annotations_after_late_index_repair(tmp_path, late_repair_source):
+    from app.pdfworker import write_pdf
+    from app.workspace import PageEdit
+
+    source, old_id, password = late_repair_source
+    original = source.read_bytes()
+    copy = tmp_path / "notes.pdf"
+    store = PdfStore()
+    try:
+        ref, = store.load(str(source), password=password)
+        ref = ref.edited(PageEdit("note_text", annotation_id=old_id, text="Updated note"))
+        ref = ref.edited(PageEdit("note", ((120, 160),), text="新批注", annotation_id="new-note"))
+        ref = ref.edited(PageEdit("freetext", (50, 200, 250, 230), text="See 5.1.8",
+                                  color=(1, 0, 0), annotation_id="red-text",
+                                  details=(("font", "Helvetica"), ("fontsize", 16))))
+        with pytest.raises(PdfError, match="新文件名"):
+            write_pdf(store, [ref], str(source))
+        assert source.read_bytes() == original
+        result = write_pdf(store, [ref], str(copy), register_result=True)
+        assert result.pages[0].page_id == ref.page_id
+        with pymupdf.open(copy) as saved:
+            assert saved.needs_pass == bool(password)
+            if password:
+                assert saved.authenticate(password)
+                assert saved.permissions & pymupdf.PDF_PERM_ANNOTATE
+                assert not saved.permissions & pymupdf.PDF_PERM_COPY
+            assert not saved.is_repaired
+            page = saved[0]
+            assert "Original page" in page.get_text()
+            assert [(a.info["id"], a.info["content"]) for a in page.annots()] == [
+                (old_id, "Updated note"), ("new-note", "新批注"), ("red-text", "See 5.1.8")]
+            pixels = page.get_pixmap(clip=pymupdf.Rect(50, 200, 250, 230)).samples
+            assert any(r > g + 80 and r > b + 80 for r, g, b in zip(pixels[::3], pixels[1::3], pixels[2::3]))
+            assert saved.xref_get_key(saved.pdf_catalog(), "PrivateInfo/Label") == ("string", "example")
+        assert source.read_bytes() == original
+    finally:
+        store.close_all()
+
+
+def test_recovery_refuses_same_count_with_lost_note_text(tmp_path, late_repair_source, monkeypatch):
+    from app import pdfedits
+    from app.workspace import PageEdit
+
+    source, old_id, _ = late_repair_source
+    original = source.read_bytes()
+    dest = tmp_path / "incomplete.pdf"
+    apply_edits = pdfedits.apply_edits
+
+    def lose_edit_on_replay(page, edits, **kwargs):
+        return False if page.parent.is_repaired else apply_edits(page, edits, **kwargs)
+
+    monkeypatch.setattr(pdfedits, "apply_edits", lose_edit_on_replay)
+    store = PdfStore()
+    try:
+        ref, = store.load(str(source))
+        ref = ref.edited(PageEdit("note_text", annotation_id=old_id, text="Updated note"))
+        with pytest.raises(PdfRecoveryError, match="内部索引有错误。重建索引后，第 1 页的批注与本次编辑不符"):
+            store.write([ref], str(dest))
+        assert not dest.exists() and not list(tmp_path.glob(".pdfasm-*"))
+        assert source.read_bytes() == original
+    finally:
+        store.close_all()
+
+
+def test_recovery_keeps_the_page_version_selected_by_the_original_index(tmp_path, late_repair_source):
+    from app.pdfworker import write_pdf
+    from app.workspace import PageEdit
+
+    source, old_id, _ = late_repair_source
+    raw = source.read_bytes()
+    with pymupdf.open(source) as doc:
+        xref = doc.page_xref(0)
+        doc.xref_set_key(xref, 'Annots', 'null')
+        stale_page = f'{xref} 0 obj\n{doc.xref_object(xref, ascii=True)}\nendobj\n'.encode('ascii')
+    # A stale definition exists physically, but the original index points to the annotated one.
+    marker = raw.rindex(b'startxref\n')
+    start = int(raw[marker:].splitlines()[1])
+    source_bytes = (raw[:start] + stale_page + raw[start:marker]
+                    + f'startxref\n{start + len(stale_page)}\n%%EOF\n'.encode('ascii'))
+    source.write_bytes(source_bytes)
+    with pymupdf.open(source) as doc:
+        assert [a.info['id'] for a in doc[0].annots()] == [old_id]
+        doc.repair()
+        assert doc.is_repaired and not list(doc[0].annots())
+
+    store = PdfStore()
+    target = tmp_path / 'recovered.pdf'
+    try:
+        page, = store.load(str(source))
+        page = page.edited(PageEdit('note', ((120, 160),), text='After editing', annotation_id='new-note'))
+        result = write_pdf(store, [page], str(target))
+        assert any('内部索引' in message for message in result.warnings)
+        with pymupdf.open(target) as saved:
+            saved.repair()
+            assert not saved.is_repaired
+            assert [(a.info['id'], a.info['content']) for a in saved[0].annots()] == [
+                (old_id, 'Before editing'), ('new-note', 'After editing')]
+        assert source.read_bytes() == source_bytes
+    finally:
+        store.close_all()
+
+
+def test_external_change_distinguishes_own_save_from_replaced_file(qapp, tmp_path):
+    source, replacement = tmp_path / 'source.pdf', tmp_path / 'replacement.pdf'
+    _make_pdf(str(source), 1, 'Original')
+    store = PdfStore()
+    try:
+        pages = store.load(str(source))
+        assert not store.has_external_change(str(source))
+        store.write(pages, str(source))
+        assert not store.has_external_change(str(source))
+        _make_pdf(str(replacement), 2, 'Changed externally')
+        os.replace(replacement, source)
+        assert store.has_external_change(str(source))
+    finally:
+        store.close_all()
+
+
 def _make_rotated_pdf(path, rotations: list[int], w: int = 300, h: int = 400) -> None:
     """每页按给定 /Rotate 写盘，模拟扫描件、手机拍的照片这类自带旋转的文件。"""
     doc = pymupdf.open()
@@ -35,6 +178,50 @@ def _make_rotated_pdf(path, rotations: list[int], w: int = 300, h: int = 400) ->
             page.set_rotation(rot)
     doc.save(path)
     doc.close()
+
+
+@pytest.mark.parametrize(("payload", "stroke", "rgb"), [
+    ("null", "[0.5]", (.5, .5, .5)),
+    ("[]", "[0 1 1 0]", (1, 0, 0)),
+    ('"text"', "[0 0 1]", (0, 0, 1)),
+])
+def test_text_box_with_non_object_settings_uses_default_style(payload, stroke, rgb):
+    from app.pdfmarks import text_settings
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        annot = page.add_freetext_annot((30, 40, 160, 72), "text")
+        doc.xref_set_key(annot.xref, "ZhiXuText", pymupdf.get_pdf_str(payload))
+        doc.xref_set_key(annot.xref, "C", stroke)
+        settings = text_settings(page, annot)
+        assert settings["fontsize"] == 12
+        assert tuple(settings["color"]) == rgb
+
+
+def test_text_box_preview_preserves_underlying_form(qapp, tmp_path):
+    from app.workspace import PageEdit
+    source = tmp_path / "field.pdf"
+    area = (30, 40, 160, 72)
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        field = pymupdf.Widget()
+        field.field_name = "name"
+        field.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+        field.field_value = "Field value"
+        field.fill_color = (1, 1, 0)
+        field.rect = pymupdf.Rect(area)
+        page.add_widget(field)
+        annot = page.add_freetext_annot(area, "moving")
+        identifier = annot.info["id"]
+        doc.save(source)
+    store = PdfStore()
+    try:
+        ref, = store.load(str(source))
+        actual, _ = store.annotation_move_preview(ref, identifier, area, 1)
+        expected = store.render_region(ref.edited(PageEdit("delete", annotation_id=identifier)), area, 1)
+        assert actual == expected
+        assert actual[0].pixelColor(3, 3).blue() < 20
+    finally:
+        store.close_all()
 
 
 def _loaded_workspace(store: PdfStore, path) -> Workspace:
@@ -123,7 +310,7 @@ def test_merge_does_not_rewrite_sources(qapp, tmp_path):
     ws = Workspace()
     ws.open_replace(store.load(str(a)), str(a))
     ws.merge_pages(store.load(str(b)))
-    assert ws.path is None
+    assert ws.path == str(a)
     out = tmp_path / "合订.pdf"
     store.write(ws.pages, str(out))
     assert a.read_bytes() == a_bytes

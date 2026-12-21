@@ -1,10 +1,13 @@
 """Page size controls and a shared, bounded preview for page tools."""
+from html import escape
+
+from app.i18n import tr
 from app.themes import ui_color
 
-from PyQt6.QtCore import QPointF, Qt
-from PyQt6.QtGui import QColor, QPainter, QPen, QPolygonF
-from PyQt6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-                             QFormLayout, QHBoxLayout, QLabel, QLineEdit, QSpinBox,
+from PyQt6.QtCore import QEvent, QPointF, Qt
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPolygonF
+from PyQt6.QtWidgets import (QAbstractSpinBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+                             QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy, QSpinBox, QToolTip,
                              QStyle, QStyleOptionComboBox, QStyleOptionSpinBox,
                              QVBoxLayout, QWidget)
 
@@ -40,6 +43,10 @@ class ClearComboBox(QComboBox):
 
     def paintEvent(self, event):
         super().paintEvent(event)
+        from PyQt6.QtWidgets import QApplication
+        app = QApplication.instance()
+        if app is not None and getattr(app.style(), "_draws_combo_arrow", False):
+            return
         option = QStyleOptionComboBox()
         self.initStyleOption(option)
         area = self.style().subControlRect(QStyle.ComplexControl.CC_ComboBox, option,
@@ -47,22 +54,103 @@ class ClearComboBox(QComboBox):
         center = area.center()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(QColor(ui_color('#3B6654' if self.isEnabled() else '#9BAAA1')), 1.8))
+        painter.setPen(QPen(QColor(ui_color('#3B6654' if self.isEnabled() else '#9BAAA1')), 1.6))
         painter.drawPolyline(QPolygonF([QPointF(center.x() - 4, center.y() - 2),
             QPointF(center.x(), center.y() + 2), QPointF(center.x() + 4, center.y() - 2)]))
 
 
+class ElidedComboBox(ClearComboBox):
+    def __init__(self):
+        super().__init__()
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+
+    def initStyleOption(self, option):  # noqa: N802 - Qt 回调
+        super().initStyleOption(option)
+        option.currentText = self._elided(option, option.currentText)
+
+    def _elided(self, option, text):
+        text_rect = self.style().subControlRect(
+            QStyle.ComplexControl.CC_ComboBox, option, QStyle.SubControl.SC_ComboBoxEditField, self)
+        return option.fontMetrics.elidedText(
+            " ".join(text.splitlines()), Qt.TextElideMode.ElideRight, max(0, text_rect.width() - 4))
+
+    def resizeEvent(self, event):  # noqa: N802 - Qt 回调
+        super().resizeEvent(event)
+        if not self.count() and self.placeholderText() and self.toolTip():
+            option = QStyleOptionComboBox()
+            super().initStyleOption(option)
+            self.setPlaceholderText(self._elided(option, self.toolTip()))
+
+    def event(self, event):
+        if event.type() == QEvent.Type.ToolTip and (value := self.currentText()):
+            option = QStyleOptionComboBox()
+            self.initStyleOption(option)
+            if option.currentText != value:
+                parts = [escape(value)]
+                if self.toolTip():
+                    parts.append(escape(self.toolTip()))
+                QToolTip.showText(event.globalPos(), "<qt>" + "<br>".join(parts) + "</qt>", self)
+                return True
+        return super().event(event)
+
+    def showPopup(self):  # noqa: N802 - Qt 回调
+        view = self.view()
+        selected_font = QFont(view.font())
+        selected_font.setWeight(max(selected_font.weight(), QFont.Weight.DemiBold))
+        metrics = QFontMetrics(selected_font)
+        widest = max((metrics.horizontalAdvance(self.itemText(row)) for row in range(self.count())), default=0)
+        # 选中项加粗，右侧还要为勾选标记、边框和滚动条预留空间。
+        width = widest + 46 + view.verticalScrollBar().sizeHint().width()
+        view.setMinimumWidth(min(width, self.screen().availableGeometry().width()))
+        super().showPopup()
+
+
+class ElidedButton(QPushButton):
+    """Keep a full accessible label when a translated action is wider than its slot."""
+    def __init__(self, text):
+        super().__init__(text)
+        self.setAccessibleName(text)
+        self.setToolTip(text)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setAutoDefault(False)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit_text()
+
+    def fit_text(self):
+        padding = max(0, self.sizeHint().width() - self.fontMetrics().horizontalAdvance(self.text()))
+        self.setText(self.fontMetrics().elidedText(
+            self.accessibleName(), Qt.TextElideMode.ElideRight, max(0, self.width() - padding)))
+
+
 def _draw_spin_controls(widget):
+    if widget.buttonSymbols() == QAbstractSpinBox.ButtonSymbols.NoButtons:
+        return
     option = QStyleOptionSpinBox()
     widget.initStyleOption(option)
+    up_area = widget.style().subControlRect(QStyle.ComplexControl.CC_SpinBox, option, QStyle.SubControl.SC_SpinBoxUp, widget)
+    down_area = widget.style().subControlRect(QStyle.ComplexControl.CC_SpinBox, option, QStyle.SubControl.SC_SpinBoxDown, widget)
+    if up_area.isEmpty() and down_area.isEmpty():
+        return
     painter = QPainter(widget)
-    painter.setPen(QPen(QColor(ui_color('#3B6654' if widget.isEnabled() else '#9BAAA1')), 1.4))
-    for control, plus in ((QStyle.SubControl.SC_SpinBoxUp, True), (QStyle.SubControl.SC_SpinBoxDown, False)):
-        area = widget.style().subControlRect(QStyle.ComplexControl.CC_SpinBox, option, control, widget)
-        center = area.center()
-        painter.drawLine(center.x() - 3, center.y(), center.x() + 3, center.y())
-        if plus:
-            painter.drawLine(center.x(), center.y() - 3, center.x(), center.y() + 3)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    # Subtle vertical hairline separating the numeric value from the up/down chevrons
+    sep_x = min(up_area.left(), down_area.left()) - 0.5
+    painter.setPen(QPen(QColor(ui_color('#E5EEEC')), 1.0))
+    painter.drawLine(QPointF(sep_x, 5.0), QPointF(sep_x, widget.height() - 5.0))
+    color = ui_color('#526B65' if widget.isEnabled() else '#9BAAA1')
+    painter.setPen(QPen(QColor(color), 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    for area, up in ((up_area, True), (down_area, False)):
+        if area.isEmpty():
+            continue
+        cx, cy = area.center().x() + 0.5, area.center().y() + (0.8 if up else -0.4)
+        dy = -1.6 if up else 1.6
+        painter.drawPolyline(QPolygonF([
+            QPointF(cx - 3.0, cy - dy),
+            QPointF(cx, cy + dy),
+            QPointF(cx + 3.0, cy - dy),
+        ]))
 
 
 class ClearSpinBox(QSpinBox):
@@ -91,13 +179,13 @@ class PageScope(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         self.mode = ClearComboBox()
         if selected:
-            self.mode.addItem(f'所选页面（{len(selected)} 页）', 'selected')
-        self.mode.addItem(f'全部页面（{len(pages)} 页）', 'all')
-        self.mode.addItem('指定页码', 'range')
-        self.mode.setAccessibleName('处理页面范围')
+            self.mode.addItem(tr('所选页面（{p0} 页）', p0=f'{len(selected)}'), 'selected')
+        self.mode.addItem(tr('全部页面（{p0} 页）', p0=f'{len(pages)}'), 'all')
+        self.mode.addItem(tr('指定页码'), 'range')
+        self.mode.setAccessibleName(tr('处理页面范围'))
         self.range = QLineEdit()
-        self.range.setPlaceholderText('例如 1-3，5')
-        self.range.setAccessibleName('指定页码')
+        self.range.setPlaceholderText(tr('例如 1-3，5'))
+        self.range.setAccessibleName(tr('指定页码'))
         layout.addWidget(self.mode)
         layout.addWidget(self.range)
         self.mode.currentIndexChanged.connect(self.sync)
@@ -129,42 +217,42 @@ class PageSizeDialog(QDialog):
     def __init__(self, host, image, selected=None):
         super().__init__(host)
         self.host, self.pages = host, tuple(host.ws.pages)
-        self.setWindowTitle('调整页面大小')
+        self.setWindowTitle(tr('调整页面大小'))
         layout = QVBoxLayout(self)
         selected = host.ws.target_indices() if selected is None else selected
         self.scope = PageScope(self.pages, selected)
         form = QFormLayout()
-        form.addRow('处理范围', self.scope)
+        form.addRow(tr('处理范围'), self.scope)
         self.preset = ClearComboBox()
-        self.preset.setAccessibleName('目标纸张大小')
+        self.preset.setAccessibleName(tr('目标纸张大小'))
         self.preset.setMaxVisibleItems(10)
         for key, (name, width, height) in PAPER_SIZES.items():
             self.preset.addItem(f'{name} · {width:g} × {height:g} mm', key)
         self.preset.insertSeparator(self.preset.count())
         for text, value in (('匹配参考页', 'reference'), ('自定义尺寸', 'custom')):
             self.preset.addItem(text, value)
-        form.addRow('纸张大小', self.preset)
+        form.addRow(tr('纸张大小'), self.preset)
         self.reference = ClearSpinBox()
         self.reference.setRange(0, len(self.pages))
         self.reference.setSpecialValueText('请选择参考页')
-        self.reference.setPrefix('第 ')
-        self.reference.setSuffix(' 页')
+        self.reference.setPrefix(tr('第 '))
+        self.reference.setSuffix(tr(' 页'))
         chosen = selected
         self.reference.setValue(min(chosen) if chosen and min(chosen) > 0 else 0)
-        form.addRow('参考页面', self.reference)
+        form.addRow(tr('参考页面'), self.reference)
         self.orientation = ClearComboBox()
-        self.orientation.addItem('纵向', False)
-        self.orientation.addItem('横向', True)
-        form.addRow('纸张方向', self.orientation)
+        self.orientation.addItem(tr('纵向'), False)
+        self.orientation.addItem(tr('横向'), True)
+        form.addRow(tr('纸张方向'), self.orientation)
         sizes = QHBoxLayout()
         self.width_input, self.height_input = spin_mm(), spin_mm(297)
-        self.width_input.setAccessibleName('目标页面宽度')
-        self.height_input.setAccessibleName('目标页面高度')
-        sizes.addWidget(QLabel('宽'))
+        self.width_input.setAccessibleName(tr('目标页面宽度'))
+        self.height_input.setAccessibleName(tr('目标页面高度'))
+        sizes.addWidget(QLabel(tr('宽')))
         sizes.addWidget(self.width_input)
-        sizes.addWidget(QLabel('高'))
+        sizes.addWidget(QLabel(tr('高')))
         sizes.addWidget(self.height_input)
-        form.addRow('实际宽高', sizes)
+        form.addRow(tr('实际宽高'), sizes)
         self.form = form
         body = QHBoxLayout()
         form.setFormAlignment(Qt.AlignmentFlag.AlignTop)
@@ -176,12 +264,12 @@ class PageSizeDialog(QDialog):
         self.status = QLabel()
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
-        hint = QLabel('滚轮查看上下页。只处理所选范围，内容等比居中，可能留白；可撤销，保存时另存副本。')
+        hint = QLabel(tr('滚轮查看上下页。只处理所选范围，内容等比居中，可能留白；可撤销，保存时另存副本。'))
         hint.setWordWrap(True)
         layout.addWidget(hint)
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText('应用到页面')
-        self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText('取消')
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText(tr('应用到页面'))
+        self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(tr('取消'))
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
         layout.addWidget(self.buttons)
@@ -226,7 +314,7 @@ class PageSizeDialog(QDialog):
                     spin.blockSignals(True)
                     spin.setValue(value / PT_PER_MM)
                     spin.blockSignals(False)
-            self.status.setText(f'将调整 {len(indices)} 页 · {size[0] / PT_PER_MM:.2f} × {size[1] / PT_PER_MM:.2f} mm')
+            self.status.setText(tr('将调整 {p0} 页 · {p1} × {p2} mm', p0=f'{len(indices)}', p1=f'{size[0] / PT_PER_MM:.2f}', p2=f'{size[1] / PT_PER_MM:.2f}'))
             self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(True)
         except ValueError as exc:
             self.status.setText(str(exc))
@@ -247,8 +335,28 @@ class PageSizeDialog(QDialog):
         super().done(result)
 
 
+def prepare_geometry(store, pages, indices, make_edit, progress, cancel):
+    """Replay every candidate before committing a single undoable batch."""
+    from app.output import check_cancel
+    from app.pdfio import PdfError
+    changes = {}
+    for step, row in enumerate(indices):
+        check_cancel(cancel)
+        ref = pages[row]
+        try:
+            candidate = ref.edited(make_edit(ref))
+            with store._render_page(candidate, cancel):
+                pass
+        except (ValueError, PdfError) as exc:
+            raise ValueError(tr('第 {p0} 页：{p1}', p0=row + 1, p1=str(exc))) from exc
+        changes[row] = candidate
+        progress(step + 1, len(indices), tr('第 {p0} 页 · {p1}', p0=row + 1, p1=f'{step + 1} / {len(indices)}'))
+    check_cancel(cancel)
+    return changes
+
+
 def resize_pages(host):
-    from app.output import OperationCancelled, check_cancel
+    from app.output import OperationCancelled
     from app.pagegeometry import geometry_edit
     from app.pdfio import PdfError
     from app.progress import run_operation
@@ -265,24 +373,15 @@ def resize_pages(host):
         indices, size = dialog.scope.indices(), dialog.target_size()
         dialog.deleteLater()
         def prepare(progress, cancel):
-            changes = {}
-            for step, row in enumerate(indices):
-                check_cancel(cancel)
-                ref = before[row]
-                candidate = ref.edited(geometry_edit(host.store, ref, size))
-                with host.store._render_page(candidate, cancel):
-                    pass
-                changes[row] = candidate
-                progress(step + 1, len(indices), f'已准备 {step + 1} / {len(indices)} 页')
-            check_cancel(cancel)
-            return changes
+            return prepare_geometry(host.store, before, indices,
+                                    lambda ref: geometry_edit(host.store, ref, size), progress, cancel)
         changes = run_operation(host, '调整页面大小', prepare, cancellable=True)
         if tuple(host.ws.pages) != before:
             raise ValueError('工作区已改变，请重新选择页面。')
         host.ws.edit_pages(changes, '调整页面大小')
         host.refresh()
-        host.statusBar().showMessage(f'已调整 {len(changes)} 页；Ctrl+Z 可撤销，保存时另存副本。', 6500)
+        host.statusBar().showMessage(host.shortcut_manager.describe(tr('已调整 {p0} 页；Ctrl+Z 可撤销，保存时另存副本。', p0=f'{len(changes)}')), 6500)
     except OperationCancelled:
-        host.statusBar().showMessage('已取消，页面未修改。', 5000)
+        host.statusBar().showMessage(tr('已取消，页面未修改。'), 5000)
     except (ValueError, PdfError) as exc:
-        QMessageBox.warning(host, '无法调整页面大小', str(exc))
+        QMessageBox.warning(host, tr('无法调整页面大小'), str(exc))

@@ -44,6 +44,57 @@ def check_ofd_mosaic(store, folder):
     assert hashlib.sha256(source.read_bytes()).digest() == digest
 
 
+def check_enhanced_scan_word(window, convert_menu, folder, image):
+    """Exercise the real menu, progress dialog, CPU worker and DOCX writer."""
+    from xml.etree import ElementTree
+    from zipfile import ZipFile
+    import pymupdf
+    from PyQt6.QtCore import QTimer
+    from PyQt6.QtWidgets import QApplication, QMessageBox
+    from app.i18n import tr
+    from app.ocr.word_export import W
+
+    source = folder / '混合扫描合成.pdf'
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_image(page.rect, stream=image)
+        page.insert_text((70, 770), 'Folio 8', fontsize=14)
+        doc.save(source)
+    original = source.read_bytes()
+    window.ws.open_replace(window.store.load(str(source)), str(source))
+    window.refresh()
+    next(action for action in convert_menu.actions() if action.text() == tr('PDF 转 Word')).trigger()
+    converter = window._word_windows[-1]
+    messages = []
+
+    def dismiss_result():
+        popup = QApplication.activeModalWidget()
+        if isinstance(popup, QMessageBox):
+            messages.append(popup.detailedText())
+            popup.accept()
+
+    timer = QTimer()
+    timer.timeout.connect(dismiss_result)
+    timer.start(20)
+    try:
+        QApplication.processEvents()  # Load the current document into the converter.
+        assert converter.table.rowCount() == 1 and converter.pdf_mode.currentData() == 'auto'
+        converter.advanced.click()
+        converter.pdf_mode.setCurrentIndex(converter.pdf_mode.findData('layout'))
+        assert converter.enhance_scan.isVisible() and not converter.enhance_scan.isChecked()
+        converter.enhance_scan.click()
+        converter.start.click()
+        assert messages and tr('已生成 Word（增强扫描版式）。请核对识别文字及关键表格。') in messages[-1], messages
+    finally:
+        timer.stop()
+        converter.close()
+    with ZipFile(source.with_suffix('.docx')) as archive:
+        xml = ElementTree.fromstring(archive.read('word/document.xml'))
+        text = ''.join(node.text or '' for node in xml.iter(f'{{{W}}}t'))
+    assert '中文预算' in text and '12345.67' in text and text.count('Folio 8') == 1
+    assert source.read_bytes() == original
+
+
 def self_test(report_path: Path, ocr_runtime: Path | None = None) -> int:
     report = {"ok": False, "frozen": bool(getattr(sys, "frozen", False)), "checks": []}
     restore_storage = restore_ui = None
@@ -70,6 +121,11 @@ def self_test(report_path: Path, ocr_runtime: Path | None = None) -> int:
         qapp.setStyle("Fusion")
         report["platform"] = qapp.platformName()
         assert report["platform"] == "windows", "Windows platform plugin did not load"
+        # Exercise pywin32's native timestamp conversion used by CredRead without
+        # accessing the credential store. DOS date 33 is January 1, 1980.
+        import pywintypes
+        assert pywintypes.DosDateTimeToTime(33, 0).tzinfo is not None
+        report["checks"].append("Windows credential timestamp conversion")
         assert hashlib.sha256(b"abc").hexdigest() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         assert hashlib.md5(b"abc").hexdigest() == "900150983cd24fb0d6963f7d28e17f72"
         for size in (16, 24, 32, 48, 64, 128, 256):
@@ -98,27 +154,25 @@ def self_test(report_path: Path, ocr_runtime: Path | None = None) -> int:
             from app.imagecompress import compress_image
             from app.imaging import images_to_pdf
             from PIL import Image
-            from random import Random
             sample_image = folder / '生成 图片.png'
             Image.new('RGBA', (320, 240), (40, 130, 90, 150)).save(sample_image, 'PNG', compress_level=0)
             image_result = compress_image(sample_image)
             assert image_result.path and image_result.after < image_result.before
             with Image.open(sample_image) as original, Image.open(image_result.path) as compressed:
-                assert original.convert('RGBA').tobytes() == compressed.convert('RGBA').tobytes()
-            assert compress_image(sample_image, compact=True, smaller_than=image_result.after).path is None
-            textured = folder / '生成 纹理.png'
-            Image.frombytes('RGB', (160, 120), Random(47).randbytes(160 * 120 * 3)).resize((640, 480)).save(textured, 'PNG')
-            lossless = compress_image(textured)
-            compact = compress_image(textured, compact=True, smaller_than=lossless.after)
-            assert lossless.path and compact.path and compact.after < lossless.after
-            with Image.open(compact.path) as compressed:
-                assert compressed.format == 'WEBP' and compressed.size == (640, 480)
+                assert compressed.format == 'PNG' and original.tobytes() == compressed.tobytes()
+            for target_format in ('JPEG', 'WEBP'):
+                converted = compress_image(sample_image, output_format=target_format)
+                with Image.open(converted.path) as compressed:
+                    assert compressed.format == target_format and compressed.size == (320, 240)
+                    if target_format == 'WEBP':
+                        assert compressed.getpixel((0, 0))[3] == 150
             webp = folder / '生成 WebP.webp'
             Image.new('RGB', (320, 240), (40, 130, 90)).save(webp, 'WEBP', lossless=True)
             from app.imagequick import ImageQuickDialog
             from app.pdfio import PdfStore
             quick = ImageQuickDialog([str(sample_image)], 'compress')
-            quick.closing = True  # Inspect construction without starting another job.
+            assert quick.format_choice.currentData() is None
+            assert [quick.format_choice.itemData(index) for index in range(1, 4)] == ['JPEG', 'PNG', 'WEBP']
             quick.close()
             quick.deleteLater()
             image_store = PdfStore()
@@ -128,7 +182,7 @@ def self_test(report_path: Path, ocr_runtime: Path | None = None) -> int:
                     assert converted.page_count == 1 and converted[0].get_images()
             finally:
                 image_store.close_all()
-            report['checks'].append('adaptive lossless PNG/WebP, explicit smaller lossy WebP, alpha preservation, Qt WebP decoder and image quick dialog')
+            report['checks'].append('default PNG compression, selected JPG and WebP output, alpha preservation, Qt WebP decoder and image quick dialog')
             locations = StorageDialog()
             installer = RuntimeInstallDialog(folder / 'local-package.zip')
             assert locations.paths['cache'].text() == str(folder / 'cache')
@@ -152,6 +206,18 @@ def self_test(report_path: Path, ocr_runtime: Path | None = None) -> int:
             window = MainWindow()
             try:
                 assert window.windowTitle() == "未命名"
+                from PyQt6.QtGui import QDesktopServices
+                open_url = QDesktopServices.openUrl
+                opened = []
+                try:
+                    QDesktopServices.openUrl = staticmethod(lambda url: opened.append(url) or True)
+                    window.feature_overview_action.trigger()
+                finally:
+                    QDesktopServices.openUrl = open_url
+                assert len(opened) == 1 and opened[0].isLocalFile()
+                overview = Path(opened[0].toLocalFile())
+                assert overview.name == 'features.html' and overview.is_file()
+                report['checks'].append("local feature overview launched from the Help menu")
                 if ocr_runtime is None:
                     from native_window_check import check_native_window
                     report["native_resize"] = check_native_window(window, qapp)
@@ -178,9 +244,8 @@ def self_test(report_path: Path, ocr_runtime: Path | None = None) -> int:
                 context_dialog.deleteLater()
                 other = registration_plan(str(folder / 'other/ZhiXuPDF.exe'), portable=not menus.plan.portable)
                 assert menus.plan.clsid != other.clsid and set(menus.plan.trees).isdisjoint(other.trees)
-                document_menu = next(action.menu() for action in window._menubar.actions() if action.text() == '文档')
-                compression_menu = next(action.menu() for action in document_menu.actions() if action.text() == '压缩')
-                assert window.image_compress_action in compression_menu.actions()
+                convert_menu = next(action.menu() for action in window._menubar.actions() if action.text() == '转换')
+                assert window.image_compress_action in convert_menu.actions()
                 assert window.image_compress_action.text() == '压缩图片' and window.image_compress_action.isEnabled()
                 report['checks'].append('edition-isolated menu IDs, default-off controls and in-app image compression entry')
                 from app.pagetoolsui import PageSizeDialog
@@ -412,6 +477,8 @@ def self_test(report_path: Path, ocr_runtime: Path | None = None) -> int:
                         text = ''.join(node.text or '' for node in xml.iter('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t'))
                     assert '中文预算' in text and '12345.67' in text
                     report['checks'].append('OCR rectangle copy to an in-memory test target and editable DOCX using the recognized text layer')
+                    check_enhanced_scan_word(window, convert_menu, folder, image)
+                    report['checks'].append('PDF-to-Word menu with enhanced scanned layout, editable mixed-page text and one native folio')
             finally:
                 QThreadPool.globalInstance().waitForDone()
                 window.ws.reset()

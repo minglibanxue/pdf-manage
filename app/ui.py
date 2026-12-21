@@ -1,21 +1,26 @@
 from __future__ import annotations
+from app.i18n import tr
 from app.themes import (
-    THEMES, current_theme, initialize_theme, set_theme_style, theme_manager, theme_swatch, ui_color,
+    CommandMenu, THEMES, UI_FONT_FAMILIES, current_theme, ensure_chevron_icons, initialize_theme,
+    scaled_font_pixels, set_theme_style, theme_manager, theme_swatch, ui_color,
 )
 
 import ctypes
 import math
 import os
 import sys
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, replace
-from itertools import count
+from itertools import count, groupby
 from pathlib import Path
 from bisect import bisect_left, bisect_right
 
+from PyQt6 import sip
 from PyQt6.QtCore import (
     QAbstractListModel,
     QByteArray,
+    QCoreApplication,
     QEvent,
     QItemSelection,
     QItemSelectionModel,
@@ -26,6 +31,7 @@ from PyQt6.QtCore import (
     QRectF,
     Qt,
     QSettings,
+    QSignalBlocker,
     QSize,
     QThreadPool,
     QThread,
@@ -44,13 +50,12 @@ from PyQt6.QtGui import (
     QFont,
     QGuiApplication,
     QImage,
-    QKeySequence,
     QPainter,
     QPainterPath,
     QPen,
     QPolygonF,
     QPixmap,
-    QShortcut,
+    QRegion,
     QTransform,
     QUndoGroup,
     QWheelEvent,
@@ -63,7 +68,6 @@ from PyQt6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFrame,
-    QGraphicsPixmapItem,
     QGraphicsScene,
     QGraphicsView,
     QHBoxLayout,
@@ -77,7 +81,6 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
-    QRadioButton,
     QScrollArea,
     QSpinBox,
     QSplitter,
@@ -89,20 +92,23 @@ from PyQt6.QtWidgets import (
     QToolButton,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 from app import APP_NAME, APP_EXE_NAME
 from app.runtime import portable_root, preferences
-from app.icons import brand_icon, toolbar_icon
+from app.icons import brand_icon, note_marker, toolbar_icon
 from app.progress import TaskProgressDialog, run_operation
-from app.output import OperationCancelled
-from app.pdfio import (NeedPassword, PdfError, PdfStore, WriteNeedsConfirmation,
+from app.output import OperationCancelled, check_cancel
+from app.pdfio import (NeedPassword, PdfError, PdfRecoveryError, PdfStore, WriteNeedsConfirmation,
                        WriteOptions, apply_output_conflicts, is_encrypted_file)
-from app.workspace import Workspace, parse_page_range, parse_range_segments
+from app.workspace import Workspace, page_intervals, preferred_scope
 from app.startup import mark
 from app.storage import TemporaryWorkspace, export_path, output_directory
 from app.rendering import RenderResult, RenderScheduler, RenderSignals
 from app.readingcache import ReadingCache, native_width_matches
+from app.readingcolors import ReadingColorJob, ReadingColors, ReadingPixmapItem
+from app.mergeopenui import is_pdf_workspace
 
 THUMB_W = 96
 THUMB_MIN_W = 64
@@ -169,12 +175,15 @@ ICON_PX = 22
 # 落到屏幕上才是系统窗口按钮那种约 10px 的笔画。
 CAPTION_PX = 22
 WM_MOUSEMOVE = 0x0200
+WM_NCCALCSIZE = 0x0083
 WM_NCHITTEST = 0x0084
 WM_NCMOUSEMOVE = 0x00A0
 WM_NCLBUTTONDOWN = 0x00A1
 WM_NCLBUTTONUP = 0x00A2
 WM_NCLBUTTONDBLCLK = 0x00A3
 HTMAXBUTTON = 9
+WS_CAPTION = 0x00C00000
+WS_THICKFRAME = 0x00040000
 
 
 def sidebar_thumb_width(view_w: int, scrollbar_w: int) -> int:
@@ -219,161 +228,208 @@ def zoom_by_steps(zoom: float, steps: int, step: float) -> float:
 def pixmap_bytes(pix: QPixmap) -> int:
     return pix.width() * pix.height() * 4
 
+_CHEVRON_DOWN_URL, _CHEVRON_DOWN_DISABLED_URL = ensure_chevron_icons()
+
 STYLESHEET = """
 QMainWindow {
     background: #F3F6F5;
-    color: #134E4A;
+    color: #1E293B;
     border: 1px solid #C5D5D2;
 }
-QMainWindow[maximized="true"] { border: none; }
+QMainWindow[maximized="true"], QMainWindow[borderlessReader="true"] { border: none; border-radius: 0; }
 QMainWindow, QWidget {
     background: #F3F6F5;
-    color: #134E4A;
-    font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
-    font-size: 14px;
+    color: #1E293B;
+    font-family: __UI_FONT_FAMILIES__;
+    font-size: 13px;
 }
 QFrame#card, QFrame#exportSidebar {
     background: #FFFFFF;
     border: 1px solid #E2EEEC;
-    border-radius: 12px;
+    border-radius: 10px;
 }
+QFrame#dialogCard {
+    background: #FFFFFF;
+    border: 1px solid #DFE8E3;
+    border-radius: 10px;
+}
+QFrame#card[borderlessReader="true"] { border: none; border-radius: 0; }
 QLabel#hint {
-    color: #4D6B67;
-    font-size: 14px;
+    color: #526B65;
+    font-size: 12px;
 }
-QLabel, QRadioButton { background: transparent; }
-QLabel#documentName { font-size: 16px; font-weight: 600; }
-QLabel#saveState { color: #4D6B67; padding: 4px 8px; }
-QLabel#welcomeTitle { font-size: 26px; font-weight: 600; }
-QSpinBox {
-    background: #FFFFFF; border: 1px solid #D7E8E4;
-    border-radius: 6px; padding: 6px; min-height: 24px;
+QLabel#sectionTitle {
+    color: #526B65;
+    font-size: 12px;
+    font-weight: 600;
 }
-QSpinBox:focus { border: 2px solid #0D9488; }
+QLabel, QRadioButton, QCheckBox { background: transparent; }
+QLabel#documentName { font-size: 15px; font-weight: 600; }
+QLabel#saveState { color: #526B65; padding: 4px 8px; font-size: 12px; }
+QLabel#welcomeTitle { font-size: 24px; font-weight: 600; }
 QScrollArea { background: transparent; border: none; }
 QLabel#caption {
-    color: #134E4A;
-    font-size: 14px;
+    color: #1E293B;
+    font-size: 13px;
     font-weight: 600;
     padding: 2px 0 4px 0;
 }
 QLabel#empty {
-    color: #4D6B67;
-    font-size: 16px;
+    color: #526B65;
+    font-size: 14px;
 }
 QLabel#windowTitle {
-    color: #134E4A;
+    color: #1E293B;
     font-size: 13px;
     font-weight: 600;
     padding: 0 12px;
 }
 QPushButton {
-    min-height: 30px;
-    padding: 6px 14px;
+    min-height: 20px;
+    padding: 5px 14px;
     background: #FFFFFF;
-    border: 1px solid #D7E8E4;
-    border-radius: 10px;
-    font-size: 14px;
+    color: #1E293B;
+    border: 1px solid #D5E2DE;
+    border-radius: 6px;
+    font-size: 13px;
 }
 QFrame#workbench {
-    background: #FFFFFF; border: 1px solid #E2EEEC; border-radius: 12px;
+    background: #FFFFFF; border: 1px solid #E2EEEC; border-radius: 10px;
 }
-QFrame#workbench QPushButton { min-height: 26px; padding: 4px 12px; border-radius: 7px; }
+QFrame#workbench QPushButton { min-height: 22px; padding: 4px 12px; border-radius: 6px; }
 QFrame#modeSwitch {
-    background: #EEF3F0; border: 1px solid #CBDCD4; border-radius: 9px;
+    background: #EEF3F0; border: 1px solid #CBDCD4; border-radius: 8px;
 }
 QFrame#modeSwitch QToolButton {
     background: transparent; border: 1px solid transparent; border-radius: 6px;
 }
 QFrame#modeSwitch QToolButton:hover { background: #DDE9E2; }
-QFrame#modeSwitch QToolButton:checked { background: #0F766E; border-color: #0F766E; }
+QFrame#modeSwitch QToolButton:checked { background: #0F766E; border-color: #0F766E; color: #FFFFFF; }
 QFrame#modeSwitch QToolButton:checked:hover { background: #115E59; }
-QFrame#modeSwitch QToolButton:focus { border: 2px solid #134E4A; }
-QFrame#modeSwitch QToolButton:checked:focus { border: 2px dotted #FFFFFF; }
-QPushButton:hover { background: #F0FDFA; }
-QPushButton:pressed { background: #CCFBF1; }
-QPushButton:focus { border: 2px solid #0D9488; }
-QPushButton:disabled { color: #94A3B8; border-color: #E5EEEC; }
+QFrame#modeSwitch QToolButton:focus { border: 1.5px solid #0F766E; }
+QFrame#modeSwitch QToolButton:checked:focus { border: 1.5px dotted #FFFFFF; }
+QPushButton:hover { background: #F0F6F3; border-color: #99B2AC; }
+QPushButton:pressed { background: #E4F2ED; }
+QPushButton:focus { border: 1.5px solid #0F766E; }
+QPushButton:disabled { color: #84958F; background: #F7FAF9; border-color: #E5EEEC; }
 QPushButton#primary, QPushButton[primary="true"] {
     background: #0F766E;
     color: #FFFFFF;
     border: 1px solid #0F766E;
     font-weight: 600;
+    padding: 5px 16px;
 }
-QPushButton#primary:hover, QPushButton[primary="true"]:hover { background: #0D9488; border-color: #0D9488; }
+QPushButton#primary:hover, QPushButton[primary="true"]:hover { background: #0E8076; border-color: #0E8076; }
 QPushButton#primary:pressed, QPushButton[primary="true"]:pressed { background: #115E59; border-color: #115E59; }
 QPushButton#primary:disabled, QPushButton[primary="true"]:disabled {
-    background: #94A3B8;
-    border-color: #94A3B8;
-    color: #F1F5F9;
+    background: #E8F0ED;
+    border-color: #D5E2DE;
+    color: #84958F;
+    font-weight: 500;
 }
 QPushButton[danger="true"] { color: #B91C1C; border-color: #FECACA; }
 QPushButton[danger="true"]:hover { background: #FEF2F2; }
 QSpinBox, QDoubleSpinBox {
     background: #FFFFFF;
-    border: 1px solid #D7E8E4;
+    border: 1px solid #D5E2DE;
     border-radius: 6px;
-    padding: 2px 4px;
-    min-height: 24px;
-    color: #134E4A;
+    padding: 3px 6px;
+    min-height: 22px;
+    color: #1E293B;
+    font-size: 13px;
 }
-QSpinBox:focus, QDoubleSpinBox:focus { border: 1.5px solid #0D9488; }
+QSpinBox:hover, QDoubleSpinBox:hover { border-color: #99B2AC; }
+QSpinBox:focus, QDoubleSpinBox:focus { border: 1.5px solid #0F766E; }
+QSpinBox:disabled, QDoubleSpinBox:disabled { color: #84958F; background: #F7FAF9; border-color: #E5EEEC; }
 QSpinBox::up-button, QSpinBox::down-button,
 QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
-    width: 14px;
+    width: 16px;
     border: none;
     background: transparent;
 }
 QSpinBox::up-button:hover, QSpinBox::down-button:hover,
 QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {
-    background: #E1F3EF;
+    background: #EAF1EE;
+    border-radius: 3px;
 }
 QComboBox {
-    min-height: 32px;
-    padding: 4px 10px;
+    min-height: 22px;
+    padding: 3px 26px 3px 10px;
     background: #FFFFFF;
-    border: 1px solid #D7E8E4;
-    border-radius: 8px;
-    color: #134E4A;
+    border: 1px solid #D5E2DE;
+    border-radius: 6px;
+    color: #1E293B;
     font-size: 13px;
 }
-QComboBox:hover { border-color: #0D9488; background: #F0FDFA; }
-QComboBox:focus { border: 2px solid #0D9488; }
-QComboBox:disabled { color: #94A3B8; background: #F8FBFA; border-color: #E2EEEC; }
+QComboBox:hover { border-color: #99B2AC; background: #FAFCFB; }
+QComboBox:focus { border: 1.5px solid #0F766E; }
+QComboBox:disabled { color: #84958F; background: #F7FAF9; border-color: #E5EEEC; }
 QComboBox::drop-down {
     subcontrol-origin: padding;
     subcontrol-position: top right;
-    width: 24px;
-    border-left: none;
+    width: 26px;
+    border: none;
+    background: transparent;
+}
+QComboBox::down-arrow {
+    image: url("__CHEVRON_DOWN_URL__");
+    width: 12px;
+    height: 12px;
+}
+QComboBox::down-arrow:disabled {
+    image: url("__CHEVRON_DOWN_DISABLED_URL__");
 }
 QComboBox QAbstractItemView {
     background: #FFFFFF;
-    border: 1px solid #D7E8E4;
+    border: 1px solid #C5D5D2;
     border-radius: 8px;
-    padding: 4px;
-    selection-background-color: #CCFBF1;
-    selection-color: #134E4A;
+    padding: 4px 0px;
+    selection-background-color: #E6F1EB;
+    selection-color: #1E293B;
     outline: none;
+}
+QFrame#segmentedTrack {
+    background: #EEF3F0;
+    border: none;
+    border-radius: 7px;
+}
+QFrame#segmentedTrack QPushButton {
+    min-height: 24px;
+    padding: 2px 10px;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    background: transparent;
+    color: #526B65;
+    font-size: 13px;
+    font-weight: 400;
+}
+QFrame#segmentedTrack QPushButton:hover {
+    color: #1E293B;
+    background: #E6F1EB;
+}
+QFrame#segmentedTrack QPushButton:checked {
+    background: #FFFFFF;
+    border: 1px solid #D5E2DE;
+    color: #1E293B;
+    font-weight: 600;
+}
+QFrame#segmentedTrack QPushButton:focus {
+    border: 1.5px solid #0F766E;
+}
+QFrame#segmentedTrack QPushButton:disabled {
+    background: transparent;
+    border-color: transparent;
+    color: #84958F;
+}
+QFrame#segmentedTrack QPushButton:checked:disabled {
+    background: #F7FAF9;
+    border: 1px solid #E5EEEC;
+    color: #84958F;
 }
 QCheckBox {
     spacing: 8px;
-    color: #134E4A;
-    font-size: 14px;
-}
-QCheckBox::indicator {
-    width: 18px;
-    height: 18px;
-    border: 1px solid #C5D5D2;
-    border-radius: 4px;
-    background: #FFFFFF;
-}
-QCheckBox::indicator:hover {
-    border-color: #0D9488;
-    background: #F0FDFA;
-}
-QCheckBox::indicator:checked {
-    border-color: #0F766E;
-    background: #0F766E;
+    color: #1E293B;
+    font-size: 13px;
 }
 QTreeWidget {
     background: #FFFFFF;
@@ -396,6 +452,20 @@ QTreeWidget::item:selected {
     background: #CCFBF1;
     color: #0F766E;
     font-weight: 600;
+}
+QTreeWidget#outlineTree::item {
+    height: -1px;
+    min-height: 30px;
+    border-radius: 0;
+}
+QTreeWidget#outlineTree::item:hover {
+    background: #F8FBFA;
+    color: #134E4A;
+}
+QTreeWidget#outlineTree::item:selected {
+    background: #F0FDFA;
+    color: #134E4A;
+    font-weight: normal;
 }
 QHeaderView::section {
     background: #F8FBFA;
@@ -499,6 +569,30 @@ QFrame#annotationBar QToolButton:checked {
     color: #0F6557; background: #E4F2ED; border-color: #BDD8CA; font-weight: 600;
 }
 QFrame#annotationBar QToolButton:focus { border-color: #0D9488; }
+QFrame#annotationBar QToolButton[reviewSplit="true"] {
+    min-width: 24px;
+    padding: 0 20px 0 3px;
+}
+QFrame#annotationBar QToolButton[reviewSplit="true"]::menu-button {
+    subcontrol-origin: padding;
+    subcontrol-position: right center;
+    width: 18px;
+    background: transparent;
+    border: none;
+    border-left: 1px solid #D7E3DF;
+    border-top-right-radius: 5px;
+    border-bottom-right-radius: 5px;
+}
+QFrame#annotationBar QToolButton[reviewSplit="true"]::menu-button:disabled { border-color: transparent; }
+QFrame#annotationBar QToolButton[reviewSplit="true"]::menu-arrow,
+QFrame#annotationBar QPushButton#arrowGalleryTrigger::menu-indicator {
+    image: url("__CHEVRON_DOWN_URL__");
+    width: 10px;
+    height: 10px;
+}
+QFrame#annotationBar QToolButton[reviewSplit="true"]::menu-arrow:disabled {
+    image: url("__CHEVRON_DOWN_DISABLED_URL__");
+}
 QFrame#annotationBar QToolButton#qt_toolbar_ext_button { min-width: 24px; padding: 0; }
 QToolBar#reviewTools { background: transparent; border: 1px solid transparent; padding: 0; spacing: 2px; }
 QToolBar#reviewTools::separator { background: #DCE5DF; width: 1px; margin: 8px 6px; }
@@ -530,6 +624,7 @@ QFrame#annotationBar QPushButton:disabled {
     background: transparent;
     border: 1px solid #E2EEEC;
 }
+QFrame#annotationBar QPushButton#arrowGalleryTrigger { min-height: 0; padding: 0 8px; }
 QToolButton {
     min-width: 40px;
     min-height: 40px;
@@ -549,10 +644,17 @@ QToolButton[primary="true"] {
     background: #0F766E;
     border: 1px solid #0F766E;
 }
-QToolButton[primary="true"]:hover { background: #0D9488; }
+QToolButton[primary="true"]:hover { background: #0E8076; }
 QToolButton[primary="true"]:pressed { background: #0F766E; }
 QToolButton[danger="true"] { color: #B91C1C; }
 QToolButton[danger="true"]:hover { background: #FEF2F2; }
+QToolButton#helpButton {
+    min-width: 28px; min-height: 28px; padding: 0; background: transparent;
+    border: none; border-radius: 4px;
+}
+QToolButton#helpButton:hover { background: #E6F7F4; }
+QToolButton#helpButton:pressed { background: #CCFBF1; }
+QToolButton#helpButton::menu-indicator { image: none; }
 QToolButton#winBtn {
     min-width: 46px;
     min-height: 40px;
@@ -582,37 +684,44 @@ QToolTip {
     font-size: 13px;
 }
 QLineEdit {
-    min-height: 36px;
-    padding: 6px 10px;
-    background: #F8FBFA;
-    border: 1px solid #D7E8E4;
-    border-radius: 10px;
-    font-size: 14px;
+    min-height: 22px;
+    padding: 4px 10px;
+    background: #FFFFFF;
+    border: 1px solid #D5E2DE;
+    border-radius: 6px;
+    font-size: 13px;
+    color: #1E293B;
+}
+QLineEdit:hover {
+    border-color: #99B2AC;
 }
 QLineEdit:focus {
     background: #FFFFFF;
-    border: 2px solid #0D9488;
+    border: 1.5px solid #0F766E;
+}
+QLineEdit:disabled {
+    color: #84958F;
+    background: #F7FAF9;
+    border-color: #E5EEEC;
+}
+QPlainTextEdit#outlineNameEditor {
+    min-height: 0;
+    padding: 0 5px;
+    border: 1px solid #C5D8D5;
+    border-radius: 3px;
+    background: #FFFFFF;
+    color: #1E293B;
+}
+QPlainTextEdit#outlineNameEditor:focus {
+    border: 1px solid #0F766E;
 }
 QRadioButton {
     spacing: 8px;
-    color: #134E4A;
-    font-size: 14px;
+    color: #1E293B;
+    font-size: 13px;
 }
-QRadioButton::indicator {
-    width: 15px;
-    height: 15px;
-    border: 1.5px solid #99B2AC;
-    border-radius: 8px;
-    background: #FFFFFF;
-}
-QRadioButton::indicator:hover {
-    border-color: #0D9488;
-    background: #F0FDFA;
-}
-QRadioButton::indicator:checked {
-    border: 2px solid #0F766E;
-    border-radius: 8px;
-    background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5, stop:0 #0F766E, stop:0.48 #0F766E, stop:0.52 #FFFFFF, stop:1 #FFFFFF);
+QRadioButton:disabled {
+    color: #84958F;
 }
 QFrame#exportSidebar, QFrame#exportSidebar QWidget {
     font-family: "Microsoft YaHei UI", "Segoe UI";
@@ -670,6 +779,24 @@ QStatusBar {
     border: none;
     font-size: 13px;
 }
+QStatusBar::item { border: none; }
+QFrame#exportNotice { background: transparent; border: none; }
+QFrame#exportNotice QLabel, QPushButton#exportOpenFolder, QPushButton#undoDelete, QPushButton#openExport {
+    font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+    font-size: 12px; font-weight: 400;
+}
+QFrame#exportNotice QLabel { color: #334155; }
+QPushButton#exportOpenFolder, QPushButton#undoDelete, QPushButton#openExport, QToolButton#exportCloseNotice {
+    background: transparent; border: 1px solid transparent;
+    border-radius: 4px; min-height: 0; min-width: 0; padding: 0;
+}
+QPushButton#exportOpenFolder, QPushButton#undoDelete, QPushButton#openExport { color: #0F766E; padding: 0 5px; }
+QPushButton#exportOpenFolder:hover, QPushButton#undoDelete:hover, QPushButton#openExport:hover,
+QToolButton#exportCloseNotice:hover { background: #E6F1EB; }
+QPushButton#exportOpenFolder:pressed, QPushButton#undoDelete:pressed, QPushButton#openExport:pressed,
+QToolButton#exportCloseNotice:pressed { background: #E4F2ED; }
+QPushButton#exportOpenFolder:focus, QPushButton#undoDelete:focus, QPushButton#openExport:focus,
+QToolButton#exportCloseNotice:focus { border-color: #0F766E; }
 QSplitter::handle { background: transparent; }
 QSplitter::handle:hover { background: #D1FAE5; }
 QWidget#titleBar {
@@ -679,46 +806,48 @@ QWidget#titleBar {
 }
 QMenuBar {
     background: #F3F6F5;
-    color: #134E4A;
-    spacing: 0;
-    padding: 0 4px;
-    font-size: 14px;
+    color: #1E293B;
+    spacing: 2px;
+    padding: 2px 6px;
+    font-size: 13px;
 }
 QMenuBar::item {
-    padding: 6px 10px;
+    padding: 4px 10px;
     background: transparent;
-    border-radius: 8px;
+    border-radius: 5px;
 }
 QMenuBar::item:selected,
 QMenuBar::item:pressed {
-    background: #CCFBF1;
-    color: #134E4A;
+    background: #E6F1EB;
+    color: #1E293B;
 }
 QMenu {
     background: #FFFFFF;
-    color: #134E4A;
-    border: 1px solid #E2EEEC;
-    padding: 6px;
-    border-radius: 10px;
+    color: #1E293B;
+    border: 1px solid #D5E2DE;
+    padding: 4px;
+    border-radius: 8px;
+    font-size: 13px;
 }
 QMenu::item {
-    padding: 8px 28px 8px 16px;
+    padding: 5px 34px 5px 12px;
+    margin: 1px 0;
     background: transparent;
-    border-radius: 8px;
+    border-radius: 5px;
 }
 QMenu::item:selected {
-    background: #CCFBF1;
-    color: #134E4A;
+    background: #E6F1EB;
+    color: #1E293B;
 }
 QMenu::item:disabled {
-    color: #94A3B8;
+    color: #84958F;
     background: transparent;
 }
 QMenu::indicator:checked { color: #0F766E; }
 QMenu::separator {
     height: 1px;
-    background: #E2EEEC;
-    margin: 4px 10px;
+    background: #E5EEEC;
+    margin: 4px 8px;
 }
 QFrame#documentTabBar {
     background: #EEF4F2;
@@ -727,15 +856,15 @@ QFrame#documentTabBar {
 }
 QFrame#docTabPill {
     background: transparent;
-    border: 1px solid transparent;
-    border-radius: 7px;
+    border: none;
+    border-bottom: 1px solid transparent;
 }
 QFrame#docTabPill:hover {
-    background: #E2EEEB;
+    background: #F3F4F6;
 }
 QFrame#docTabPill[active="true"] {
     background: #FFFFFF;
-    border: 1px solid #C5D8D5;
+    border-bottom-color: #0F766E;
 }
 QFrame#docTabPill[dropTarget="true"] {
     background: #F0FDFA;
@@ -777,7 +906,8 @@ QToolButton#docTabNew {
 QToolButton#docTabNew:hover {
     background: #E2EEEB;
 }
-"""
+""".replace("__UI_FONT_FAMILIES__", UI_FONT_FAMILIES).replace(
+    "__CHEVRON_DOWN_URL__", _CHEVRON_DOWN_URL).replace("__CHEVRON_DOWN_DISABLED_URL__", _CHEVRON_DOWN_DISABLED_URL)
 
 
 def _is_image_path(path):
@@ -797,15 +927,20 @@ def _document_paths_from_mime(mime: QMimeData) -> list[str]:
 
 class PageThumbDelegate(QStyledItemDelegate):
     """选中：主题色描边和角标；文档缩略图保持原色。"""
+    footer_height = 0
+    inset = 3
+
+    def card_rect(self, slot):
+        pad = self.inset
+        return slot.adjusted(pad, pad, -pad, -pad - self.footer_height)
 
     def paint(self, painter, option, index) -> None:
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
         focused = bool(option.state & QStyle.StateFlag.State_HasFocus)
-        rect = option.rect.adjusted(3, 3, -3, -3)
+        rect = self.card_rect(option.rect)
         if rect.width() < 8 or rect.height() < 8:
             return
-
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
@@ -843,10 +978,21 @@ class PageThumbDelegate(QStyledItemDelegate):
             )
             painter.drawPixmap(target, pix, QRectF(pix.rect()))
             painter.setOpacity(1.0)
+            note_data = index.data(PageListModel.NoteMarkersRole)
+            if note_data:
+                (page_w, page_h), markers = note_data
+                sx, sy = dw / page_w, dh / page_h
+                painter.save()
+                painter.setClipRect(target, Qt.ClipOperation.IntersectClip)
+                for (x0, y0, x1, y1), color in markers:
+                    marker = QRectF(target.x() + x0 * sx, target.y() + y0 * sy,
+                                    (x1 - x0) * sx, (y1 - y0) * sy)
+                    note_marker(color).render(painter, marker)
+                painter.restore()
 
         text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
         font = QFont(option.font)
-        font.setPixelSize(12)
+        font.setPixelSize(scaled_font_pixels(12))
         font.setBold(selected)
         painter.setFont(font)
         painter.setPen(QColor(ui_color("#0F766E")) if selected else QColor(ui_color("#4D6B67")))
@@ -874,8 +1020,8 @@ class PageThumbDelegate(QStyledItemDelegate):
             mark.lineTo(cx - r * 0.12, cy + r * 0.38)
             mark.lineTo(cx + r * 0.48, cy - r * 0.35)
             painter.drawPath(mark)
-        elif focused:
-            painter.setPen(QPen(QColor(ui_color("#94A3B8")), 1))
+        if focused:
+            painter.setPen(QPen(QColor(ui_color('accent')), 1.5, Qt.PenStyle.DashLine))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(QRectF(rect.adjusted(4, 4, -4, -4)), 8, 8)
 
@@ -883,11 +1029,12 @@ class PageThumbDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option, index):
         hint = index.data(Qt.ItemDataRole.SizeHintRole)
-        return hint if isinstance(hint, QSize) else super().sizeHint(option, index)
+        return hint + QSize(0, self.footer_height) if isinstance(hint, QSize) else super().sizeHint(option, index)
 
 
 class PageListView(QListView):
     zoom_steps = pyqtSignal(int)
+    box_selection_updated = pyqtSignal()
 
     def __init__(self, arrange: bool, parent=None) -> None:
         super().__init__(parent)
@@ -895,42 +1042,30 @@ class PageListView(QListView):
         self._host = None
         self._acc = 0
         self._drop_row: int | None = None
+        self._drop_after = False
         self._paste_anchor = None
         self._pending_paste_gap = None
         self._highlight_rect = QRectF()
         self._highlight_opacity = 1.0
-        self._drop_motion = QVariantAnimation(self)
-        self._drop_motion.setDuration(140)
-        self._drop_motion.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._drop_motion.valueChanged.connect(self._move_highlight)
         self._drop_fade = QVariantAnimation(self)
         self._drop_fade.setDuration(240)
         self._drop_fade.valueChanged.connect(self._fade_highlight)
         self._drop_fade.finished.connect(self._clear_highlight)
         self.verticalScrollBar().valueChanged.connect(self._relocate_highlight)
         self.horizontalScrollBar().valueChanged.connect(self._relocate_highlight)
-        # 网格槽位可以统一，但卡片必须保留各页尺寸；横竖混排时不能复用某一页的高度。
-        self.setUniformItemSizes(False)
+        self.setUniformItemSizes(False)  # 横竖混排时，各页卡片尺寸不同。
         self.setIconSize(QSize(THUMB_W, int(THUMB_W * THUMB_RATIO_DEFAULT)))
         self.setSelectionMode(QListView.SelectionMode.ExtendedSelection)
-        self.setToolTip('单击选择一页；Ctrl+单击加选或取消，Shift+单击连续选择。拖动调整顺序，Ctrl+拖动复制页面。')
+        self.setToolTip(tr('单击选择一页；Ctrl+单击加选或取消，Shift+单击连续选择。拖动调整顺序，Ctrl+拖动复制页面。'))
         self.setItemDelegate(PageThumbDelegate(self))
         self.setMovement(QListView.Movement.Static)
-        if arrange:
-            self.setViewMode(QListView.ViewMode.IconMode)
-            self.setFlow(QListView.Flow.LeftToRight)
-            self.setWrapping(True)
-            self.setResizeMode(QListView.ResizeMode.Adjust)
-            self.setSpacing(12)
-            self.setGridSize(QSize())
-        else:
-            self.setViewMode(QListView.ViewMode.IconMode)
-            self.setFlow(QListView.Flow.TopToBottom)
-            self.setWrapping(False)
-            self.setResizeMode(QListView.ResizeMode.Adjust)
-            self.setSpacing(THUMB_LIST_SPACING)
-            # 竖条常驻：viewport 宽度就不会随内容变，缩略图宽度也就定得死。宽度里已经
-            # 留出滚动条的位置，条目正好占满，不会再多出一条横向滚动条。
+        self.setViewMode(QListView.ViewMode.IconMode)
+        self.setFlow(QListView.Flow.LeftToRight if arrange else QListView.Flow.TopToBottom)
+        self.setWrapping(arrange)
+        self.setResizeMode(QListView.ResizeMode.Adjust)
+        self.setSpacing(12 if arrange else THUMB_LIST_SPACING)
+        if not arrange:
+            # 侧栏滚动条常驻，保证缩略图可用宽度不随内容变化。
             self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self.setDragEnabled(True)
         self.setAcceptDrops(True)
@@ -940,10 +1075,32 @@ class PageListView(QListView):
         self.setDragDropMode(QListView.DragDropMode.DragDrop)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
 
-    def _drop_row_at(self, pos) -> int:
-        """落点格：拖到空白处按「落到末尾」算，与 drop_target 的口径一致。"""
+    def indexAt(self, point):
+        index = super().indexAt(point)
+        # 悬浮条所在行的空白仍可用于取消选择和定位粘贴。
+        if (self._arrange and index.isValid()
+                and point.y() > self.visualRect(index).bottom() - self.itemDelegate().footer_height):
+            return QModelIndex()
+        return index
+
+    def _drop_target(self, pos) -> tuple[int, bool]:
+        """返回目标页索引或插入位置，以及是否直接指向页间空隙。"""
         hit = self.indexAt(pos)
-        return hit.row() if hit.isValid() else self.model().rowCount() - 1
+        if hit.isValid():
+            return hit.row(), False
+        if self._arrange:
+            # 只吸附同一行相邻两页之间的窄缝，其余空白仍表示文档末尾。
+            offset = QPoint(self.spacing(), 0)
+            left, right = self.indexAt(pos - offset), self.indexAt(pos + offset)
+            if left.isValid() and right.row() == left.row() + 1:
+                return right.row(), True
+        return self.model().rowCount(), True
+
+    def _preview_drop(self, pos, moving_from=None):
+        row, at_gap = self._drop_target(pos)
+        # 向后移动标在前一页右侧，向前移动或复制标在后一页左侧。
+        after = (moving_from is not None and row > moving_from) or row == self.model().rowCount()
+        self._set_drop_row(row - 1 if at_gap and after else row, after=after)
 
     def paste_gap(self):
         if self._paste_anchor is not None and self.model() is not None:
@@ -985,8 +1142,8 @@ class PageListView(QListView):
         self._paste_anchor=(self.model().ws.pages,position,frozenset(self.model().ws.selected))
         self.viewport().update()
         if self._host is not None:
-            caption=f'第 {position+1} 页前' if position<self.model().rowCount() else '文档末尾'
-            self._host.statusBar().showMessage(f'粘贴位置：{caption} · Ctrl+V 粘贴为页面',5000)
+            caption=tr('第 {p0} 页前', p0=f'{position + 1}') if position<self.model().rowCount() else tr('文档末尾')
+            self._host.statusBar().showMessage(self._host.shortcut_manager.hint('edit.paste_pages', tr('粘贴位置：{p0} · 粘贴为页面', p0=f'{caption}')),5000)
 
     def mousePressEvent(self,event):
         self._pending_paste_gap=None
@@ -1002,11 +1159,16 @@ class PageListView(QListView):
             if (event.position().toPoint()-self._pending_paste_gap[0]).manhattanLength()>QApplication.startDragDistance():
                 self._pending_paste_gap=None
         super().mouseMoveEvent(event)
+        if self.state() == self.State.DragSelectingState:
+            self.box_selection_updated.emit()
 
     def mouseReleaseEvent(self,event):
         pending=self._pending_paste_gap
         self._pending_paste_gap=None
+        box_selecting = self.state() == self.State.DragSelectingState
         super().mouseReleaseEvent(event)
+        if box_selecting:
+            self.box_selection_updated.emit()
         if (pending is not None and event.button()==Qt.MouseButton.LeftButton
                 and (event.position().toPoint()-pending[0]).manhattanLength()<=QApplication.startDragDistance()):
             self._select_paste_gap(pending[1])
@@ -1025,8 +1187,9 @@ class PageListView(QListView):
             position=max(rows)+1 if hit.row() in rows else hit.row()+1
         else:
             position=self._gap_at(point)
-        caption=f'在第 {position} 页后粘贴为页面' if position else '在文档开头粘贴为页面'
-        action=menu.addAction(caption+'\tCtrl+V')
+        caption=tr('在第 {p0} 页后粘贴为页面', p0=f'{position}') if position else tr('在文档开头粘贴为页面')
+        binding=self._host.shortcut_manager.label('edit.paste_pages')
+        action=menu.addAction(caption+('\t'+binding if binding else ''))
         action.setEnabled(self._host.paste_pages_action.isEnabled())
         action.triggered.connect(lambda:self._host.paste_pages(at_index=position,target_view=self))
         return action
@@ -1055,54 +1218,57 @@ class PageListView(QListView):
         painter.drawLine(start,end)
         painter.end()
 
-    def _set_drop_row(self, row: int | None) -> None:
-        if row == self._drop_row:
+    def _set_drop_row(self, row: int | None, *, after: bool = False) -> None:
+        if row == self._drop_row and after == self._drop_after:
             return
         self._drop_row = row
-        self._drop_motion.stop()
+        self._drop_after = after
         self._drop_fade.stop()
         self._highlight_opacity = 1.0
         if row is None or row < 0 or self.model() is None or row >= self.model().rowCount():
             self._clear_highlight()
             return
-        target = QRectF(self.visualRect(self.model().index(row, 0)))
-        start = self._highlight_rect if not self._highlight_rect.isEmpty() else target.adjusted(5, 5, -5, -5)
-        self._drop_motion.setStartValue(start)
-        self._drop_motion.setEndValue(target)
-        self._drop_motion.start()
+        self._move_highlight(self.model().index(row, 0))
 
-    def _move_highlight(self, rect) -> None:
+    def _drag_rect(self, index):
+        rect = self.visualRect(index)
+        return self.itemDelegate().card_rect(rect) if self._arrange else rect
+
+    def _update_highlight(self):
+        if not self._highlight_rect.isEmpty() and self.isVisible():
+            # 两侧包含页间的插入线。
+            pad = self.spacing() // 2 + PageThumbDelegate.inset + 3
+            self.viewport().update(self._highlight_rect.adjusted(-pad, -3, pad, 3).toAlignedRect())
+
+    def _move_highlight(self, index) -> None:
         if not self.isVisible():
             return
-        dirty = self._highlight_rect.united(rect).adjusted(-5, -5, 5, 5)
-        self._highlight_rect = QRectF(rect)
-        self.viewport().update(dirty.toAlignedRect())
+        self._update_highlight()
+        self._highlight_rect = QRectF(self._drag_rect(index))
+        self._update_highlight()
 
     def _fade_highlight(self, opacity) -> None:
         if not self.isVisible():
             return
         self._highlight_opacity = float(opacity)
-        self.viewport().update(self._highlight_rect.adjusted(-5, -5, 5, 5).toAlignedRect())
+        self._update_highlight()
 
     def _clear_highlight(self) -> None:
-        old = self._highlight_rect
+        self._update_highlight()
         self._highlight_rect = QRectF()
-        if self.isVisible():
-            self.viewport().update(old.adjusted(-5, -5, 5, 5).toAlignedRect())
 
     def _relocate_highlight(self) -> None:
         if self._drop_row is not None and self.model() is not None and 0 <= self._drop_row < self.model().rowCount():
-            self._drop_motion.stop()
-            self._move_highlight(QRectF(self.visualRect(self.model().index(self._drop_row, 0))))
+            self._move_highlight(self.model().index(self._drop_row, 0))
 
     def _show_landing(self, row) -> None:
-        if not self.isVisible():
+        if sip.isdeleted(self) or not self.isVisible():
             return
         index = self.model().index(row, 0)
         if not index.isValid():
             return
         self.scrollTo(index)
-        self._move_highlight(QRectF(self.visualRect(index)))
+        self._move_highlight(index)
         self._drop_fade.setStartValue(1.0)
         self._drop_fade.setEndValue(0.0)
         self._drop_fade.start()
@@ -1115,7 +1281,7 @@ class PageListView(QListView):
         if index not in indexes:
             index = indexes[0]
         # 抓取已显示的缩略图，不为拖动重新解析或渲染 PDF。
-        rect = self.visualRect(index).intersected(self.viewport().rect())
+        rect = self._drag_rect(index).intersected(self.viewport().rect())
         if rect.isEmpty():
             return
         pix = self.viewport().grab(rect)
@@ -1126,9 +1292,14 @@ class PageListView(QListView):
         drag.setPixmap(pix)
         drag.setHotSpot(QPoint(pix.width() // 2, pix.height() // 2))
         self.model().drag_source_ws = self.model().ws
+        sidebar = getattr(self._host, 'immersive', None) if not self._arrange else None
         try:
+            if sidebar is not None:
+                sidebar.begin_page_drag()
             drag.exec(Qt.DropAction.MoveAction | Qt.DropAction.CopyAction)
         finally:
+            if sidebar is not None:
+                sidebar.end_page_drag()
             self.model().drag_source_ws = None
             self._set_drop_row(None)
             drag.deleteLater()
@@ -1137,7 +1308,13 @@ class PageListView(QListView):
         model = self.model()
         source_ws = getattr(model, 'drag_source_ws', None) or model.ws
         copy = source_ws is not model.ws or bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
-        self._set_drop_row(self._drop_row_at(event.position().toPoint()))
+        try:
+            sources = [int(row) for row in bytes(event.mimeData().data(MIME)).decode("utf-8").split(",")]
+        except (ValueError, UnicodeDecodeError):
+            self._set_drop_row(None)
+            event.ignore()
+            return
+        self._preview_drop(event.position().toPoint(), None if copy else min(sources))
         event.setDropAction(Qt.DropAction.CopyAction if copy else Qt.DropAction.MoveAction)
         event.accept()
 
@@ -1148,7 +1325,7 @@ class PageListView(QListView):
         if _document_paths_from_mime(event.mimeData()):
             model = self.model()
             if model is not None and not model.store.operation_reason(model.ws.pages, "modify"):
-                self._set_drop_row(self._drop_row_at(event.position().toPoint()))
+                self._preview_drop(event.position().toPoint())
                 event.acceptProposedAction()
                 return
         event.ignore()
@@ -1160,7 +1337,7 @@ class PageListView(QListView):
         if _document_paths_from_mime(event.mimeData()):
             model = self.model()
             if model is not None and not model.store.operation_reason(model.ws.pages, "modify"):
-                self._set_drop_row(self._drop_row_at(event.position().toPoint()))
+                self._preview_drop(event.position().toPoint())
                 event.acceptProposedAction()
                 return
         event.ignore()
@@ -1173,9 +1350,7 @@ class PageListView(QListView):
         model = self.model()
         pdf_paths = _document_paths_from_mime(event.mimeData())
         if pdf_paths:
-            pos = event.position().toPoint()
-            hit = self.indexAt(pos)
-            at_index = hit.row() if hit.isValid() else (model.rowCount() if model is not None else 0)
+            at_index, _ = self._drop_target(event.position().toPoint())
             self._set_drop_row(None)
             host = self._host or self.window()
             if hasattr(host, "insert_dropped_files") and host.insert_dropped_files(
@@ -1198,37 +1373,24 @@ class PageListView(QListView):
             self._set_drop_row(None)
             event.ignore()
             return
-        pos = event.position().toPoint()
-        hit = self.indexAt(pos)
-        dest = hit.row() if hit.isValid() else -1
-        count = model.rowCount()
         self._set_drop_row(None)
         source_ws = getattr(model, "drag_source_ws", None) or model.ws
         model.drag_source_ws = None
-        if source_ws is not model.ws:
-            at_index = hit.row() if hit.isValid() else count
+        if not sources or any(row < 0 or row >= len(source_ws.pages) for row in sources):
+            event.ignore()
+            return
+        dest, at_gap = self._drop_target(event.position().toPoint())
+        if source_ws is not model.ws or event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             host = self._host or self.window()
             if hasattr(host, "insert_pages_from_workspace") and host.insert_pages_from_workspace(
-                source_ws, sources, at_index=at_index, target_view=self
+                source_ws, sources, at_index=dest, target_view=self
             ):
-                event.setDropAction(Qt.DropAction.CopyAction)
-                event.accept()
-                return
-            event.ignore()
-            return
-        if not sources or any(row < 0 or row >= count for row in sources):
-            event.ignore()
-            return
-        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            host = self._host or self.window()
-            at_index = hit.row() if hit.isValid() else count
-            if host.insert_pages_from_workspace(model.ws, sources, at_index=at_index, target_view=self):
                 event.setDropAction(Qt.DropAction.CopyAction)
                 event.accept()
             else:
                 event.ignore()
             return
-        model.ws.move_pages(sources, dest)
+        model.ws.move_pages(sources, dest, at_gap=at_gap)
         event.setDropAction(Qt.DropAction.MoveAction)
         event.accept()
         model.reordered.emit()
@@ -1247,11 +1409,22 @@ class PageListView(QListView):
         painter.setOpacity(self._highlight_opacity)
         painter.setPen(QPen(QColor(ui_color("#0D9488")), 2))
         landing = QColor(ui_color("accent"))
-        landing.setAlpha(56)
+        landing.setAlpha(22 if self._arrange else 56)
         painter.setBrush(landing)
-        painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 8, 8)
-        painter.setPen(QPen(QColor(ui_color("#0D9488")), 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.drawLine(QPointF(rect.left() + 4, rect.top() + 12), QPointF(rect.left() + 4, rect.bottom() - 12))
+        if self._arrange:
+            painter.drawRoundedRect(rect, 10, 10)
+        else:
+            painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 8, 8)
+        if self._drop_row is not None:
+            painter.setPen(QPen(QColor(ui_color("#0D9488")), 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            if self._arrange:
+                offset = self.spacing() / 2 + PageThumbDelegate.inset
+                x = rect.right() + offset if self._drop_after else rect.left() - offset
+                start, end = QPointF(x, rect.top() + 5), QPointF(x, rect.bottom() - 5)
+            else:
+                y = rect.bottom() - 4 if self._drop_after else rect.top() + 4
+                start, end = QPointF(rect.left() + 12, y), QPointF(rect.right() - 12, y)
+            painter.drawLine(start, end)
         painter.end()
 
     def wheelEvent(self, event: QWheelEvent) -> None:
@@ -1265,7 +1438,7 @@ class PageListView(QListView):
 
 
 class PreviewView(QGraphicsView):
-    zoom_steps = pyqtSignal(int)
+    zoom_steps = pyqtSignal(int, QPointF)
     page_step = pyqtSignal(int)
     view_changed = pyqtSignal()
 
@@ -1274,6 +1447,7 @@ class PreviewView(QGraphicsView):
         self._acc = 0
         self._scene = QGraphicsScene(self)
         self.page_rects = []
+        self.fit_page_size = (0, 0)
         self._page_tops = []
         self._page_bottoms = []
         self._rows = []
@@ -1290,9 +1464,15 @@ class PreviewView(QGraphicsView):
         self.search_areas = {}
         self.note_markers = {}
         self.current_search = -1
-        self._item = QGraphicsPixmapItem()
+        self.reading_colors = ReadingColors()
+        self.borderless = False
+        self._reading_color_cache = OrderedDict()
+        self._reading_color_pending = None
+        self._reading_color_signals = RenderSignals(self)
+        self._reading_color_signals.done.connect(self._on_reading_color, Qt.ConnectionType.QueuedConnection)
+        self._item = ReadingPixmapItem(self)
         self._scene.addItem(self._item)
-        self._detail = QGraphicsPixmapItem()
+        self._detail = ReadingPixmapItem(self)
         self._detail.setZValue(1)
         self._scene.addItem(self._detail)
         self._other_details = {}
@@ -1301,10 +1481,11 @@ class PreviewView(QGraphicsView):
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setProperty("themeCanvas", "#F4F7F6")
         self.setBackgroundBrush(QColor(ui_color("#F4F7F6")))
-        # 稳态下位图恰好是 1:1 设备像素，此提示只在缩放过渡期间生效，
-        # 让等待重渲染的这段时间不再是锯齿块。
+        # 画布每帧都填充底色；允许 Qt 在平移时复用屏幕上已有的像素。
+        self.viewport().setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        # 缩放时平滑复用页图；选区变化时整幅刷新视口，避免局部采样取整导致文字偏移一个像素。
         self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        self.setCacheMode(QGraphicsView.CacheModeFlag.CacheBackground)
+        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
         self.setDragMode(QGraphicsView.DragMode.NoDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
@@ -1317,6 +1498,77 @@ class PreviewView(QGraphicsView):
 
     def photo(self) -> QPixmap:
         return self._item.pixmap()
+
+    def pan_by(self, delta: QPoint) -> None:
+        horizontal, vertical = self.horizontalScrollBar(), self.verticalScrollBar()
+        old_x, old_y = horizontal.value(), vertical.value()
+        rtl = self.isRightToLeft()
+        mode = self.viewportUpdateMode()
+        with QSignalBlocker(self):
+            self.setViewportUpdateMode(self.ViewportUpdateMode.NoViewportUpdate)
+            try:
+                horizontal.setValue(old_x + (delta.x() if rtl else -delta.x()))
+                vertical.setValue(old_y - delta.y())
+            finally:
+                self.setViewportUpdateMode(mode)
+        dx, dy = old_x - horizontal.value(), old_y - vertical.value()
+        if not (dx or dy):
+            return
+        if rtl:
+            dx = -dx
+        canvas = self.viewport()
+        # 两侧各留出悬浮按钮和阴影的宽度，否则 Qt 会因画布边缘被遮挡而整幅重画。
+        middle = canvas.rect().adjusted(80, 0, -80, 0)
+        if middle.isEmpty() or not canvas.childrenRegion().isEmpty():
+            canvas.update()
+        else:
+            canvas.scroll(dx, dy, middle)
+            canvas.update(QRegion(canvas.rect()).subtracted(QRegion(middle)))
+        self.view_changed.emit()
+
+    def set_reading_colors(self, colors):
+        if colors != self.reading_colors:
+            self.reading_colors = colors
+            self._reading_color_cache.clear()
+        background = ((colors.paper if colors.enabled else '#FFFFFF') if self.borderless else
+                      colors.canvas if colors.enabled else ui_color('#F4F7F6'))
+        self.setBackgroundBrush(QColor(background))
+        self.resetCachedContent()
+        self.viewport().update()
+
+    def set_borderless(self, enabled):
+        if enabled == self.borderless:
+            return
+        if enabled:
+            self._saved_scroll_policies = (self.horizontalScrollBarPolicy(), self.verticalScrollBarPolicy())
+        self.borderless = enabled
+        horizontal, vertical = ((Qt.ScrollBarPolicy.ScrollBarAlwaysOff,) * 2 if enabled else self._saved_scroll_policies)
+        self.setHorizontalScrollBarPolicy(horizontal)
+        self.setVerticalScrollBarPolicy(vertical)
+        self.set_reading_colors(self.reading_colors)
+
+    def reading_image(self, pixmap):
+        key = pixmap.cacheKey()
+        cached = self._reading_color_cache.get(key)
+        if cached is not None:
+            self._reading_color_cache.move_to_end(key)
+            return cached
+        image = pixmap.toImage()
+        if self._reading_color_pending is None and not image.isNull():
+            self._reading_color_pending = (key, self.reading_colors)
+            QThreadPool.globalInstance().start(ReadingColorJob(
+                self.reading_colors, image, self._reading_color_pending, self._reading_color_signals))
+        return image
+
+    def _on_reading_color(self, key, image):
+        self._reading_color_pending = None
+        # Keep the indexed image: Qt draws it directly without a full-page QPixmap conversion.
+        if key[1] == self.reading_colors and self.reading_colors.enabled and image.sizeInBytes() <= READING_CACHE_BYTES:
+            self._reading_color_cache[key[0]] = image
+            while (len(self._reading_color_cache) > 32 or sum(
+                    item.sizeInBytes() for item in self._reading_color_cache.values()) > READING_CACHE_BYTES):
+                self._reading_color_cache.popitem(last=False)
+        self.viewport().update()
 
     def set_pages(self, signature, sizes, *, spread=False, columns=None) -> bool:
         # A size edit keeps the source and rotation but invalidates every layer's geometry.
@@ -1338,9 +1590,10 @@ class PreviewView(QGraphicsView):
         self._row_rects = []
         self._page_rows = []
         width = max((w for w, h in sizes), default=0)
+        self.fit_page_size = (width, max((h for w, h in sizes), default=0))
         if columns == 4:
             cell_width = width
-            cell_height = max((h for w, h in sizes), default=0)
+            cell_height = self.fit_page_size[1]
             width = cell_width * 2 + 12 if sizes else 0
             height = cell_height * 2 + 16
             y = 0
@@ -1457,8 +1710,11 @@ class PreviewView(QGraphicsView):
         for index in self.visible_pages(rect):
             page = self.page_rects[index]
             if page.intersects(rect):
+                if self.borderless:
+                    painter.fillRect(page, QColor(self.reading_colors.paper) if self.reading_colors.enabled else Qt.GlobalColor.white)
+                    continue
                 painter.fillRect(page.translated(2 / scale, 3 / scale), QColor(ui_color("#E4EAE7")))
-                painter.fillRect(page, Qt.GlobalColor.white)
+                painter.fillRect(page, QColor(self.reading_colors.paper) if self.reading_colors.enabled else Qt.GlobalColor.white)
                 pen = QPen(QColor(ui_color("#D7E3DF")))
                 pen.setCosmetic(True)
                 painter.setPen(pen)
@@ -1477,7 +1733,7 @@ class PreviewView(QGraphicsView):
     def set_neighbor(self, index, image) -> None:
         item = self.neighbors.get(index)
         if item is None:
-            item = QGraphicsPixmapItem()
+            item = ReadingPixmapItem(self)
             self._scene.addItem(item)
             self.neighbors[index] = item
         rect = self.page_rects[index]
@@ -1486,9 +1742,9 @@ class PreviewView(QGraphicsView):
         item.setPos(rect.topLeft())
         item.setVisible(self.is_page_shown(index))
 
-    def set_note_markers(self, index, summary) -> None:
-        self.note_markers[index] = tuple(QRectF(x0, y0, x1 - x0, y1 - y0)
-            for x0, y0, x1, y1 in (summary.get('note_rects', ()) if summary else ()))
+    def set_note_markers(self, index, markers) -> None:
+        self.note_markers[index] = tuple((QRectF(x0, y0, x1 - x0, y1 - y0), color)
+                                         for (x0, y0, x1, y1), color in markers)
         self.viewport().update()
 
     def set_search_results(self, results, current):
@@ -1507,6 +1763,7 @@ class PreviewView(QGraphicsView):
     def drawForeground(self, painter, rect) -> None:
         super().drawForeground(painter, rect)
         painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         scale = max(self.transform().m11(), .001)
         for page in self.visible_pages(rect):
             origin = self.page_rects[page].topLeft()
@@ -1518,19 +1775,14 @@ class PreviewView(QGraphicsView):
                 pen.setCosmetic(True)
                 painter.setPen(pen)
                 painter.drawPolygon(polygon)
-            for note in self.note_markers.get(page, ()):
-                if max(note.width(), note.height()) * scale >= 20:
-                    continue
-                center = origin + note.center()
-                size = 20 / scale
-                marker = QRectF(center.x() - size / 2, center.y() - size / 2, size, size)
-                painter.setPen(QPen(QColor('#92400E'), 1 / scale))
-                painter.setBrush(QColor('#FDE68A'))
-                painter.drawRoundedRect(marker, 3 / scale, 3 / scale)
-                for offset in (7, 11, 15):
-                    y = marker.top() + offset / scale
-                    painter.drawLine(QPointF(marker.left() + 4 / scale, y),
-                                     QPointF(marker.right() - 4 / scale, y))
+            for note, color in self.note_markers.get(page, ()):
+                marker = note.translated(origin)
+                if max(marker.width(), marker.height()) * scale < 20:
+                    center = marker.center()
+                    size = 20 / scale
+                    marker = QRectF(center.x() - size / 2, center.y() - size / 2, size, size)
+                if marker.intersects(rect):
+                    note_marker(color).render(painter, marker)
         painter.restore()
 
     def set_photo(self, pix: QPixmap, dpr: float, page_size=None) -> None:
@@ -1552,7 +1804,7 @@ class PreviewView(QGraphicsView):
             index = self.active_page
         item = self.detail_item(index)
         if item is None:
-            item = QGraphicsPixmapItem()
+            item = ReadingPixmapItem(self)
             item.setZValue(1)
             self._scene.addItem(item)
             self._other_details[index] = item
@@ -1583,7 +1835,9 @@ class PreviewView(QGraphicsView):
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             self._acc, steps = wheel_zoom_steps(self._acc, event.angleDelta().y())
             if steps:
-                self.zoom_steps.emit(steps)
+                # 统一转换为 viewport 坐标作为缩放锚点，避免将来视图加边框时产生坐标偏移。
+                anchor = QPointF(event.position()) - QPointF(self.viewport().pos())
+                self.zoom_steps.emit(steps, anchor)
             event.accept()
             return
         delta = event.angleDelta().y() or event.pixelDelta().y()
@@ -1598,10 +1852,14 @@ class PreviewView(QGraphicsView):
         super().wheelEvent(event)
 
     def keyPressEvent(self, event) -> None:
-        if self.spread and not event.modifiers() and event.key() in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
-            self.page_step.emit(-1 if event.key() == Qt.Key.Key_PageUp else 1)
-            event.accept()
-            return
+        if self.spread:
+            from app.shortcuts import manager_for
+            manager = manager_for(self)
+            for command, direction in (('reader.previous_group', -1), ('reader.next_group', 1)):
+                if manager.matches(command, event):
+                    self.page_step.emit(direction)
+                    event.accept()
+                    return
         super().keyPressEvent(event)
 
 
@@ -1617,7 +1875,10 @@ class ConversionThread(QThread):
         *,
         store: PdfStore | None = None,
         pages=None,
-        include_all_content=False,
+        content_mode='tables',
+        expected_target=None,
+        ocr_runtime=None,
+        scan_indices=(),
     ) -> None:
         super().__init__(parent)
         self.pdf_path = pdf_path
@@ -1626,7 +1887,10 @@ class ConversionThread(QThread):
         self._cancelled = False
         self.store = store
         self.pages = list(pages) if pages is not None else None
-        self.include_all_content = include_all_content
+        self.content_mode = content_mode
+        self.expected_target = expected_target
+        self.ocr_runtime = ocr_runtime
+        self.scan_indices = tuple(scan_indices)
         self.result = None
         self.report = None
         self.error_message = None
@@ -1637,6 +1901,7 @@ class ConversionThread(QThread):
     def run(self) -> None:
         scratch = None
         try:
+            from app.output import stamp
             from app.pdf2excel.converter import convert_pdf_to_excel
 
             def p_cb(cur: int, tot: int, msg: str) -> None:
@@ -1649,11 +1914,20 @@ class ConversionThread(QThread):
                 raise InterruptedError()
             source_pdf = self.pdf_path
             indices = self.page_indices
+            expected_source = None
+            if source_pdf and self.store is not None and self.pages:
+                expected_source = self.store._source(self.pages[0].source_id).disk_stamp
+                if stamp(source_pdf) != expected_source:
+                    raise PdfError(tr('源 PDF 在检查后发生变化，请重新打开后再转换。'))
+            if self.scan_indices:
+                candidates = [self.pages[i] for i in self.scan_indices]
+                self.store.require_operation(candidates, 'copy')
+                self.store.require_operation(candidates, 'content_edit')
             # 文件检查及工作区快照都属于耗时工作，不能放在 GUI 线程。
-            if source_pdf is None or is_encrypted_file(source_pdf):
+            if self.scan_indices or source_pdf is None or is_encrypted_file(source_pdf):
                 if self.store is None or not self.pages:
                     raise PdfError("缺少转换所需的页面")
-                p_cb(0, 0, "正在准备转换页面...")
+                p_cb(0, 0, tr('正在准备转换页面...'))
                 scratch = TemporaryWorkspace('excel')
                 tmp_pdf = str(Path(scratch.name) / 'workspace.pdf')
                 self.store.require_operation(self.pages, "copy")
@@ -1661,21 +1935,51 @@ class ConversionThread(QThread):
                 write_pdf(self.store, self.pages, tmp_pdf, progress_callback=p_cb,
                                  options=WriteOptions(preserve_encryption=False, operation="copy"), cancel=c_check)
                 source_pdf = tmp_pdf
+                expected_source = None
                 indices = None
             if c_check():
                 raise InterruptedError()
+            if self.scan_indices:
+                from app.ocr.contracts import OCROptions, OCRError
+                from app.ocr.service import run_ocr
+
+                def ocr_progress(cur, tot, msg):
+                    p_cb(cur, tot, tr('识别扫描页 · {p0}', p0=msg))
+
+                ocr_progress(0, 0, tr('准备离线 OCR'))
+                try:
+                    recognized = run_ocr(
+                        source_pdf, Path(scratch.name) / 'recognized.pdf', self.scan_indices,
+                        OCROptions(runtime_dir=self.ocr_runtime), ocr_progress, c_check,
+                    )
+                except OCRError as exc:
+                    raise PdfError(tr('OCR 未完成，未生成 Excel。\n{p0}', p0=str(exc))) from exc
+                if recognized.failed_pages or set(recognized.processed_pages) != set(self.scan_indices):
+                    details = '\n'.join(tr('所选第 {p0} 页：{p1}', p0=i + 1, p1=reason)
+                                        for i, reason in recognized.failed_pages)
+                    raise PdfError(tr('部分扫描页未完成识别，未生成 Excel。') + ('\n' + details if details else ''))
+                source_pdf = recognized.output_path
+            if c_check():
+                raise InterruptedError()
+
+            def excel_progress(cur, tot, msg):
+                p_cb(cur, tot, tr('转换为 Excel · {p0}', p0=msg))
+
+            excel_progress(0, 0, tr('正在准备工作簿'))
             self.result, self.report = convert_pdf_to_excel(
                 source_pdf,
                 self.output_path,
                 page_indices=indices,
-                progress_callback=p_cb,
+                progress_callback=excel_progress,
                 cancel_check=c_check,
-                include_all_content=self.include_all_content,
+                content_mode=self.content_mode,
+                expected_target=self.expected_target,
+                expected_source=expected_source,
             )
         except (InterruptedError, OperationCancelled):
-            self.error_message = "转换已被取消"
+            self.error_message = tr('转换已被取消')
         except Exception as exc:
-            self.error_message = f"转换失败：{exc}"
+            self.error_message = tr('转换失败：{p0}', p0=f'{exc}')
         finally:
             if scratch:
                 try:
@@ -1685,6 +1989,7 @@ class ConversionThread(QThread):
 
 
 class PageListModel(QAbstractListModel):
+    NoteMarkersRole = Qt.ItemDataRole.UserRole + 1
     reordered = pyqtSignal()
     busy = pyqtSignal()
 
@@ -1697,7 +2002,7 @@ class PageListModel(QAbstractListModel):
         self.live_keys = lambda: {page.render_key for page in self.ws.pages}
         self.drag_source_ws: Workspace | None = None
         # 按最近使用排序，超出预算就从最久没用过的那头丢，防止放大后一直占着内存。
-        self.thumbs: OrderedDict[tuple, tuple[QPixmap, int]] = OrderedDict()
+        self.thumbs: OrderedDict[tuple, tuple[QPixmap, int, tuple]] = OrderedDict()
         self._thumb_bytes = 0
         self._shown_bytes = 0
         self.shown: dict[tuple, QPixmap] = {}
@@ -1727,14 +2032,18 @@ class PageListModel(QAbstractListModel):
             return f"{index.row() + 1}"
         if role == Qt.ItemDataRole.DecorationRole:
             return self._thumb(page)
+        if role == self.NoteMarkersRole:
+            cached = self.thumbs.get(self._thumb_key(page))
+            if cached is not None and cached[2]:
+                return self.store.page_size(page), cached[2]
         if role == Qt.ItemDataRole.ToolTipRole:
             name = os.path.basename(page.source_path)
             try:
                 source_rotation = self.store.source_rotation(page)
             except PdfError:
                 source_rotation = 0
-            note = f" · 源文件已旋转 {source_rotation}°" if source_rotation else ""
-            return f"{name} 原第 {page.source_page + 1} 页 · 本次旋转 {page.rotation}°{note}"
+            note = tr(' · 源文件已旋转 {p0}°', p0=f'{source_rotation}') if source_rotation else ""
+            return tr('{p0} 原第 {p1} 页 · 本次旋转 {p2}°{p3}', p0=f'{name}', p1=f'{page.source_page + 1}', p2=f'{page.rotation}', p3=f'{note}')
         if role == Qt.ItemDataRole.SizeHintRole:
             return QSize(self._thumb_box(page).width() + THUMB_ITEM_W_PAD, self.item_height(page))
         return None
@@ -1969,11 +2278,13 @@ class PageListModel(QAbstractListModel):
             return
         if image is None or image.isNull():
             return
-        self._cache_put(key, (QPixmap.fromImage(image), image.width()))
+        # Reader bitmaps omit the original note artwork, so keep markers for the bitmap's lifetime.
+        markers = self.store.cached_note_markers(self.ws.pages[rows[0]])
+        self._cache_put(key, (QPixmap.fromImage(image), image.width(), markers))
         self._drop_shown(key)
         for row in rows:
             idx = self.index(row)
-            self.dataChanged.emit(idx, idx, [Qt.ItemDataRole.DecorationRole])
+            self.dataChanged.emit(idx, idx, [Qt.ItemDataRole.DecorationRole, self.NoteMarkersRole])
 
 
 class _HoverIconButton(QToolButton):
@@ -2027,6 +2338,40 @@ class ElidedTitleLabel(QLabel):
         super().paintEvent(event)
 
 
+class _HelpMenuButton(QToolButton):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self._keyboard_cue = False
+
+    def set_keyboard_cue(self, visible):
+        if self._keyboard_cue != visible:
+            self._keyboard_cue = visible
+            self.update()
+
+    def focusInEvent(self, event):
+        reason = event.reason()
+        if reason != Qt.FocusReason.PopupFocusReason:
+            self.set_keyboard_cue(reason in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason,
+                                             Qt.FocusReason.ShortcutFocusReason))
+        super().focusInEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.hasFocus() and self._keyboard_cue:
+            painter = QPainter(self)
+            painter.fillRect((self.width() - 14) // 2, self.height() - 4, 14, 2, QColor(ui_color('accent')))
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space, Qt.Key.Key_Down):
+            self.set_keyboard_cue(True)
+            menu = self.menu()
+            menu.popup(self.mapToGlobal(QPoint(0, self.height())))
+            menu.setActiveAction(menu.actions()[0])
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class TitleBar(QWidget):
     def __init__(self, host: MainWindow) -> None:
         super().__init__(host)
@@ -2046,19 +2391,33 @@ class TitleBar(QWidget):
         host._menubar.setNativeMenuBar(False)
         host._menubar.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         lay.addWidget(host._menubar)
-        host.title_label = ElidedTitleLabel("未命名", self)
+        host.title_label = ElidedTitleLabel(tr('未命名'), self)
         host.title_label.setObjectName("windowTitle")
         host.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         host.title_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         lay.addWidget(host.title_label, 1)
-        host.btn_min = self._win_btn("win-min", "最小化", host.showMinimized)
-        host.btn_max = self._win_btn("win-max", "最大化", host._toggle_max)
+        host.help_button = _HelpMenuButton(self)
+        host.help_button.setObjectName('helpButton')
+        host.help_button.setFixedSize(28, 28)
+        host.help_button.setIcon(toolbar_icon('help', '#134E4A', CAPTION_PX))
+        host.help_button.setIconSize(QSize(CAPTION_PX, CAPTION_PX))
+        host.help_button.setAccessibleName(tr('帮助与关于'))
+        host.help_button.setToolTip(tr('帮助与关于'))
+        host.help_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        host.help_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        host.help_menu = CommandMenu(tr('帮助'), host.help_button)
+        host.help_button.setMenu(host.help_menu)
+        host.help_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        lay.addWidget(host.help_button)
+        QWidget.setTabOrder(host._menubar, host.help_button)
+        host.btn_min = self._win_btn("win-min", tr('最小化'), host.showMinimized)
+        host.btn_max = self._win_btn("win-max", tr('最大化'), host._toggle_max)
         host.btn_close = _HoverIconButton("win-close", "#134E4A", "#FFFFFF", self)
         host.btn_close.setObjectName("winClose")
         host.btn_close.setFixedSize(46, 40)
-        host.btn_close.setToolTip("关闭")
-        host.btn_close.setStatusTip("关闭")
-        host.btn_close.setAccessibleName("关闭")
+        host.btn_close.setToolTip(tr('关闭'))
+        host.btn_close.setStatusTip(tr('关闭'))
+        host.btn_close.setAccessibleName(tr('关闭'))
         host.btn_close.clicked.connect(host.close)
         lay.addWidget(host.btn_min)
         lay.addWidget(host.btn_max)
@@ -2098,14 +2457,15 @@ _TAB_ID_COUNTER = count(1)
 
 @dataclass
 class _DocumentTab:
+    """Document view state; the reading/arranging work mode belongs to the window."""
+
     ws: Workspace
     tab_id: int = 0
     zoom: float = 1.0
     zoom_mode: str = "page"
     reading_layout: str = "single"
     arrange_zoom: float = 1.0
-    mode_index: int = 0
-    scroll_y: int | None = None
+    scroll_position: tuple[int, int] | None = None
 
     def __post_init__(self) -> None:
         if not self.tab_id:
@@ -2118,7 +2478,7 @@ class _TabPill(QFrame):
         self.tab_id = tab_id
         self._bar = bar
         self.setObjectName("docTabPill")
-        self.setFixedHeight(24)
+        self.setFixedHeight(31)
         self.setMinimumWidth(96)
         self.setMaximumWidth(220)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2145,8 +2505,8 @@ class _TabPill(QFrame):
         self.close_button.setFixedSize(18, 18)
         self.close_button.setIconSize(QSize(11, 11))
         self.close_button.setIcon(toolbar_icon("win-close", "#5E7B73", 11))
-        self.close_button.setToolTip("关闭此标签页")
-        self.close_button.setAccessibleName("关闭此标签页")
+        self.close_button.setToolTip(tr('关闭此标签页'))
+        self.close_button.setAccessibleName(tr('关闭此标签页'))
         self.close_button.clicked.connect(lambda: self._bar._host.close_tab(self.tab_id))
         row.addWidget(self.close_button)
 
@@ -2163,14 +2523,14 @@ class _TabPill(QFrame):
             self.update_content(tab.ws, tab.tab_id == self._bar._host._active_tab_id)
 
     def update_content(self, ws: Workspace, active: bool) -> None:
-        raw_name = os.path.basename(ws.path) if ws.path else ("未命名文档" if ws.pages or ws.dirty else "新标签页")
+        raw_name = os.path.basename(ws.path) if ws.path else (tr('未命名文档') if ws.pages or ws.dirty else tr('新标签页'))
         text = f"● {raw_name}" if ws.dirty else raw_name
         elided = self.title_label.fontMetrics().elidedText(text, Qt.TextElideMode.ElideMiddle, 152)
         if not self.property("dropTarget"):
             self.title_label.setText(elided)
         tip = ws.path or raw_name
         if ws.dirty:
-            tip = f"{tip}（有未保存修改）"
+            tip = tr('{p0}（有未保存修改）', p0=f'{tip}')
         self.setToolTip(tip)
         self.setAccessibleName(raw_name)
         if bool(self.property("active")) != active:
@@ -2191,6 +2551,32 @@ class _TabPill(QFrame):
             return
         super().mousePressEvent(event)
 
+    def contextMenuEvent(self, event) -> None:
+        host = self._bar._host
+        tab = host._get_tab(self.tab_id)
+        if tab is None:
+            return
+        has_file = bool(tab.ws.path and os.path.isfile(tab.ws.path))
+        attached = host.store.is_temporary_source(tab.ws.path)
+        multiple_tabs = len(host._tabs) > 1
+        menu = CommandMenu(self)
+        open_new = menu.addAction(tr('在新窗口中打开'))
+        open_new.setEnabled(has_file and not attached)
+        open_new.triggered.connect(lambda: host.open_tab_in_new_window(self.tab_id, close_source=False))
+        move_new = menu.addAction(tr('移至新窗口'))
+        move_new.setEnabled(has_file and multiple_tabs and not attached)
+        move_new.triggered.connect(lambda: host.open_tab_in_new_window(self.tab_id, close_source=True))
+        if attached:
+            menu.addSection(tr('请先另存附件，再在新窗口中打开。'))
+        menu.addSeparator()
+        close_self = menu.addAction(tr('关闭此标签页'))
+        close_self.triggered.connect(lambda: host.close_tab(self.tab_id))
+        close_others = menu.addAction(tr('关闭其他标签页'))
+        close_others.setEnabled(multiple_tabs)
+        close_others.triggered.connect(lambda: host.close_other_tabs(self.tab_id))
+        menu.exec(event.globalPos())
+        event.accept()
+
     def _on_drag_hover_timeout(self) -> None:
         if self._bar._host._active_tab_id != self.tab_id:
             self._bar._host.activate_tab(self.tab_id)
@@ -2203,7 +2589,7 @@ class _TabPill(QFrame):
                 count = len([row for row in bytes(mime.data(MIME)).decode("utf-8").split(",") if row])
             except (ValueError, UnicodeDecodeError):
                 count = 1
-            self.title_label.setText(f"+{max(1, count)}页到此文件")
+            self.title_label.setText(tr('+{p0}页到此文件', p0=f'{max(1, count)}'))
             if self._bar._host._active_tab_id != self.tab_id:
                 self._hover_timer.start()
             event.acceptProposedAction()
@@ -2247,8 +2633,7 @@ class _TabPill(QFrame):
                 event.ignore()
             return
         pdf_paths = _document_paths_from_mime(mime)
-        if pdf_paths:
-            self._bar._host.open_files_in_tabs(pdf_paths)
+        if pdf_paths and self._bar._host.open_files_in_tabs(pdf_paths):
             event.acceptProposedAction()
             return
         event.ignore()
@@ -2265,11 +2650,11 @@ class DocumentTabBar(QFrame):
         self.setVisible(False)
 
         row = QHBoxLayout(self)
-        row.setContentsMargins(12, 3, 12, 3)
+        row.setContentsMargins(12, 0, 12, 0)
         row.setSpacing(6)
         self._pills_layout = QHBoxLayout()
         self._pills_layout.setContentsMargins(0, 0, 0, 0)
-        self._pills_layout.setSpacing(6)
+        self._pills_layout.setSpacing(4)
         row.addLayout(self._pills_layout)
 
         self.new_tab_button = QToolButton(self)
@@ -2278,8 +2663,8 @@ class DocumentTabBar(QFrame):
         self.new_tab_button.setFixedSize(24, 24)
         self.new_tab_button.setIconSize(QSize(14, 14))
         self.new_tab_button.setIcon(toolbar_icon("plus", "#0F766E", 14))
-        self.new_tab_button.setToolTip("打开新 PDF 标签页 (Ctrl+O)")
-        self.new_tab_button.setAccessibleName("打开新 PDF 标签页")
+        self.new_tab_button.setToolTip(tr('打开新 PDF 标签页'))
+        self.new_tab_button.setAccessibleName(tr('打开新 PDF 标签页'))
         self.new_tab_button.clicked.connect(self._host.open_files)
         row.addWidget(self.new_tab_button)
         row.addStretch(1)
@@ -2306,7 +2691,7 @@ class DocumentTabBar(QFrame):
                 self._pills[tab.tab_id] = pill
                 self._pills_layout.insertWidget(idx, pill)
             pill.update_content(tab.ws, tab.tab_id == active_tab_id)
-        self.setVisible(len(tabs) > 1)
+        self.setVisible(len(tabs) > 1 or any(tab.ws.pages or tab.ws.path for tab in tabs))
 
     def dragEnterEvent(self, event) -> None:
         if _document_paths_from_mime(event.mimeData()):
@@ -2322,8 +2707,7 @@ class DocumentTabBar(QFrame):
 
     def dropEvent(self, event) -> None:
         pdf_paths = _document_paths_from_mime(event.mimeData())
-        if pdf_paths:
-            self._host.open_files_in_tabs(pdf_paths)
+        if pdf_paths and self._host.open_files_in_tabs(pdf_paths):
             event.acceptProposedAction()
             return
         event.ignore()
@@ -2349,22 +2733,33 @@ class _ExportTools(QScrollArea):
         self.rows.addStretch()
         self.setWidget(body)
 
-    def addItem(self, page, title):
-        index = len(self.pages)
+    def _header(self, title):
         header = QToolButton()
         header.setText(title)
+        header.setToolTip(title)
         header.setAccessibleName(title)
         header.setProperty("exportSection", True)
         header.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         header.setArrowType(Qt.ArrowType.RightArrow)
-        header.setCheckable(True)
         header.setCursor(Qt.CursorShape.PointingHandCursor)
         header.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         header.setFixedHeight(40)
+        self.rows.insertWidget(self.rows.count() - 1, header)
+        return header
+
+    def addShortcut(self, title, action):
+        # Direct commands don't occupy a saved accordion index.
+        header = self._header(title)
+        header.clicked.connect(action.trigger)
+        return header
+
+    def addItem(self, page, title):
+        index = len(self.pages)
+        header = self._header(title)
+        header.setCheckable(True)
         header.clicked.connect(lambda checked, i=index: self.setCurrentIndex(i if checked else -1))
         self.headers.append(header)
         self.pages.append(page)
-        self.rows.insertWidget(self.rows.count() - 1, header)
         self.rows.insertWidget(self.rows.count() - 1, page)
         page.hide()
         if index == 0:
@@ -2396,11 +2791,26 @@ class _ExportTools(QScrollArea):
 class MainWindow(QMainWindow):
     first_painted = pyqtSignal()
 
-    def __init__(self, *, opening_paths=()) -> None:
+    def __init__(self, *, opening_paths=(), resume_last: bool = True) -> None:
         mark("window_init_started")
         super().__init__()
         self._window_settings = preferences(QSettings)
+        self._resume_last = resume_last
+        self._instance_router = None
+        self._portable_menu_enabled = portable_root() is not None
+        from app.shortcuts import get_manager
+        self.shortcut_manager = get_manager(self._window_settings)
         initialize_theme(self._window_settings)
+        self._reading_colors = ReadingColors.load(self._window_settings)
+        from app.readinghistory import ReadingHistory
+        self.reading_history = ReadingHistory(self._window_settings, self)
+        self._reading_tool = self._window_settings.value('reading/tool', 'select')
+        if self._reading_tool not in ('select', 'hand'):
+            self._reading_tool = 'select'
+        self._history_timer = QTimer(self)
+        self._history_timer.setSingleShot(True)
+        self._history_timer.setInterval(1500)
+        self._history_timer.timeout.connect(self._remember_reading_state)
         self._painted = False
         self._readable_painted = False
         self._readable_sources = set()
@@ -2412,8 +2822,13 @@ class MainWindow(QMainWindow):
         self._saving = False
         self._closing = False
         self._confirming_leave = False
+        self._page_copy = None
+        self._clipboard_cleanup_timer = QTimer(self)
+        self._clipboard_cleanup_timer.setSingleShot(True)
+        self._clipboard_cleanup_timer.timeout.connect(self._release_clipboard_sources)
         self.ws = Workspace()
         self.store = PdfStore()
+        self._opened_attachments = []
         self._undo_refresh_timer = QTimer(self)
         self._undo_refresh_timer.setSingleShot(True)
         self._undo_refresh_timer.setInterval(0)
@@ -2424,6 +2839,7 @@ class MainWindow(QMainWindow):
         self._tabs: list[_DocumentTab] = [_DocumentTab(ws=self.ws)]
         self._active_tab_id: int = self._tabs[0].tab_id
         self._selection_buttons = []
+        self._delete_buttons = []
         self._syncing = False
         self._max_hover = False
         self.setAcceptDrops(True)
@@ -2475,7 +2891,7 @@ class MainWindow(QMainWindow):
         self._scroll_direction = 1
         self._scroll_y = None
         self._reader_updating = False
-        self._controls_read_only = False
+        self._controls_read_only_reason = ''
         self._reading_settle_timer = QTimer(self)
         self._reading_settle_timer.setSingleShot(True)
         self._reading_settle_timer.setInterval(READING_SETTLE_MS)
@@ -2484,12 +2900,12 @@ class MainWindow(QMainWindow):
         self._neighbor_keys = {}
         self._layout_pages = None
         self._page_images = OrderedDict()
+        self._reader_image_keys = set()
         self._page_image_bytes = 0
         self._neighbor_signals = RenderSignals()
         self._neighbor_signals.done.connect(self._on_neighbor)
         self._zoom = 1.0
-        self._zoom_mode = 'page'
-        self._reading_layout = 'single'
+        self._reading_layout, self._zoom_mode = self._default_reading_view()
         self._arrange_zoom = 1.0
         self._sidebar_w = THUMB_W
         self._last_vp_w = 0
@@ -2501,6 +2917,15 @@ class MainWindow(QMainWindow):
         self._view_zoom_timer.setSingleShot(True)
         self._view_zoom_timer.setInterval(16)
         self._view_zoom_timer.timeout.connect(self._apply_view_zoom)
+        self._zoom_animation = QVariantAnimation(self)
+        self._zoom_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._zoom_animation.valueChanged.connect(self._animate_view_zoom)
+        self._zoom_animation.finished.connect(self._finish_zoom_animation)
+        self._zoom_animation_context = None
+        self._zoom_anchor = None
+        self._custom_zoom_padding = (0.0, 0.0)
+        self._custom_zoom_padding_key = None
+        self._pending_anchor_pin = None
         self._thumb_timer = QTimer(self)
         self._thumb_timer.setSingleShot(True)
         self._thumb_timer.setInterval(120)
@@ -2520,13 +2945,132 @@ class MainWindow(QMainWindow):
         self._restore_ui_preferences()
         from app.updates import UpdateChecker
         self.updates = UpdateChecker(self._window_settings, self)
+        if self.updates.managed_by_store:
+            self.about_action.setStatusTip(tr('查看版本、项目地址与赞赏信息'))
+            self.settings_action.setStatusTip(tr('应用设置'))
+        self._notified_update_message = ""
         self.updates.changed.connect(self._update_release_notice)
-        self._notified_update_tag = ""
         self._update_release_notice()
         for signal in (self.act_pages.toggled, self.act_tools.toggled, self.sidebar_mode.currentIndexChanged):
             signal.connect(self._save_ui_preferences)
         self.refresh()
+        # The reading stack transfers focus to the document when its first page opens.
+        self.preview_stack.currentWidget().setFocus(Qt.FocusReason.OtherFocusReason)
         mark("window_ready")
+        QTimer.singleShot(0, self._continue_last_reading)
+        QTimer.singleShot(200, self.reading_history.check_missing)
+        if self.shortcut_manager.notices:
+            QTimer.singleShot(0, self._notify_shortcut_recovery)
+
+    def _notify_shortcut_recovery(self):
+        manager = self.shortcut_manager
+        if not self._closing and manager.notices and not getattr(manager, '_recovery_notified', False):
+            manager._recovery_notified = True
+            self.statusBar().showMessage(
+                tr('部分快捷键设置需要检查，请打开“文件 → 应用设置 → 快捷键 → 打开快捷键管理”查看说明。'),
+                15000,
+            )
+
+    def _continue_last_reading(self):
+        if (self._resume_last and not self._closing and not self._opening_paths and not self.ws.pages
+                and self._window_settings.value('reading/resumeLast', False, type=bool)):
+            self.reading_history.refresh()
+            if self.reading_history.entries:
+                self.open_recent_file(self.reading_history.entries[0]['path'])
+
+    def open_recent_file(self, path):
+        if self._saving or self._confirming_leave or getattr(self, '_task_dialog', None):
+            return False
+        if not self.reading_history.sync_enabled():
+            return False
+        opened = self.open_files_in_tabs([path])
+        if not opened:
+            self.reading_history.check_missing()
+        return opened
+
+    def manage_reading_history(self):
+        self.reading_history.refresh()
+        if not self.reading_history.enabled:
+            return
+        from app.recentui import ReadingHistoryDialog
+        dialog = ReadingHistoryDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _remember_reading_state(self):
+        if not self.ws.path or not self.ws.pages:
+            return
+        index = self.ws.preview_index()
+        if index is None:
+            return
+        ref = self.ws.pages[index]
+        page, offset = index, 0.
+        if self.ws.dirty:
+            if os.path.normcase(ref.source_path) != os.path.normcase(self.ws.path):
+                return
+            page = ref.source_page
+        elif self._zoom_mode != 'page' and index < len(self.preview_view.page_rects):
+            rect = self.preview_view.page_rects[index]
+            visible = self.preview_view.mapToScene(self.preview_view.viewport().rect()).boundingRect()
+            offset = (visible.top() - rect.top()) / max(1., rect.height())
+        self.reading_history.remember(self.ws.path, page, offset)
+
+    def _restore_reading_position(self, path, state):
+        if not self.ws.pages:
+            return
+        index = min(state['page'], len(self.ws.pages) - 1)
+        self.go_to_page(index + 1)
+
+        def restore_offset():
+            if (self._closing or self.ws.path != path or self.ws.preview_index() != index
+                    or self._zoom_mode == 'page' or index >= len(self.preview_view.page_rects)):
+                return
+            rect = self.preview_view.page_rects[index]
+            point = QPointF(rect.center().x(), rect.top() + rect.height() * state['offset'])
+            bar = self.preview_view.verticalScrollBar()
+            bar.setValue(bar.value() + self.preview_view.mapFromScene(point).y())
+
+        QTimer.singleShot(0, restore_offset)
+
+    def configure_shortcuts(self):
+        from app.shortcutui import ShortcutDialog
+        dialog = ShortcutDialog(self.shortcut_manager, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.statusBar().showMessage(tr('快捷键已保存，当前窗口立即生效。'), 4000)
+        dialog.deleteLater()
+
+    def toggle_reading_mode(self):
+        self.set_work_mode(0 if self._in_arrange() else 1)
+
+    def set_work_mode(self, index):
+        if (self._saving or self._confirming_leave or getattr(self, '_task_dialog', None)
+                or (index == 1 and not self.ws.pages)):
+            (self.reading_mode_action, self.arrange_mode_action)[self.stack.currentIndex()].setChecked(True)
+            return
+        if index == 1:
+            if self.immersive.borderless:
+                self.immersive.borderless_action.setChecked(False)
+            if self.immersive.fullscreen:
+                self.immersive.fullscreen_action.setChecked(False)
+        self.stack.setCurrentIndex(index)
+        (self.arrange_view if self._in_arrange() else self.preview_view).setFocus()
+
+    def set_reading_tool(self, mode):
+        tools = getattr(self, 'annotation_tools', None)
+        if tools is not None and tools.deactivate() is False:
+            self.reader_tool_actions[self._reading_tool].setChecked(True)
+            return
+        if hasattr(self, 'image_tools'):
+            self.image_tools.clear()
+        self.region_capture.cancel()
+        self.text_selection.clear()
+        self.reader_interaction.reset()
+        self._reading_tool = mode
+        self._window_settings.setValue('reading/tool', mode)
+        self.reader_tool_actions[mode].setChecked(True)
+        self.preview_view.setDragMode(QGraphicsView.DragMode.NoDrag)
+        self.preview_view.viewport().setCursor(Qt.CursorShape.OpenHandCursor if mode == 'hand' else Qt.CursorShape.ArrowCursor)
+        self.preview_view.setFocus()
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
@@ -2536,25 +3080,73 @@ class MainWindow(QMainWindow):
             self.first_painted.emit()
 
     def _chrome_actions(self) -> None:
-        self.find_action = self._act("全文搜索", self.open_search, QKeySequence.StandardKey.Find)
-        self.find_action.setIcon(toolbar_icon("search"))
-        self.find_action.setToolTip("全文搜索 (Ctrl+F)")
-        self.act_pages = QAction("页面栏", self)
+        self.find_action = self._act(tr('全文搜索'), self.open_search)
+        self.find_action.setIcon(toolbar_icon("document-search", size=ICON_PX))
+        self.find_action.setToolTip(tr('全文搜索'))
+        self.act_pages = QAction(tr('页面栏'), self)
         self.act_pages.setCheckable(True)
         self.act_pages.setChecked(False)
-        self.act_pages.setShortcut(QKeySequence("F8"))
-        self.act_pages.setIcon(toolbar_icon("panel-left"))
-        self.act_pages.setToolTip("页面栏 (F8)")
-        self.act_pages.setStatusTip("显示或隐藏左侧页面栏 (F8)")
+        self.act_pages.setIcon(toolbar_icon("page-sidebar", size=ICON_PX))
+        self.act_pages.setToolTip(tr('页面栏'))
+        self.act_pages.setStatusTip(tr('显示或隐藏左侧页面栏'))
         self.act_pages.toggled.connect(self._set_pages_visible)
-        self.act_tools = QAction("工具面板", self)
+        self.act_tools = QAction(tr('工具面板'), self)
         self.act_tools.setCheckable(True)
         self.act_tools.setChecked(False)
-        self.act_tools.setShortcut(QKeySequence("F9"))
         self.act_tools.setIcon(toolbar_icon("panel-right"))
-        self.act_tools.setToolTip("工具面板 (F9)")
-        self.act_tools.setStatusTip("显示或隐藏右侧工具面板 (F9)")
+        self.act_tools.setToolTip(tr('工具面板'))
+        self.act_tools.setStatusTip(tr('显示或隐藏右侧工具面板'))
         self.act_tools.toggled.connect(self._set_tools_visible)
+        self.act_translation = QAction(tr('翻译面板'), self)
+        self.act_translation.setCheckable(True)
+        self.act_translation.setChecked(False)
+        self.act_translation.setIcon(toolbar_icon("translate"))
+        self.act_translation.setToolTip(tr('文档翻译'))
+        self.act_translation.setStatusTip(tr('显示或隐藏右侧文档翻译面板'))
+        self.act_translation.toggled.connect(self._set_translation_visible)
+
+    def _ensure_translation(self):
+        controller = getattr(self, '_translation', None)
+        if controller is None:
+            from app.translation.ui import TranslationController
+            controller = TranslationController(self)
+            self._translation = controller
+        return controller
+
+    def _set_translation_visible(self, on: bool) -> None:
+        if not on and getattr(self, '_translation', None) is None:
+            return
+        if on and not self.ws.pages:
+            self.act_translation.setChecked(False)
+            return
+        if on:
+            self.stack.setCurrentIndex(0)
+        self._ensure_translation().set_panel_visible(on)
+
+    def open_translation_settings(self) -> None:
+        self.open_settings('translation')
+
+    def begin_region_translate(self) -> None:
+        if not self.ws.pages or not self._allow_operation('copy'):
+            return
+        self._ensure_translation().begin_region_translate()
+
+    def translate_selected_text(self) -> None:
+        if not self.ws.pages or not self._allow_operation('copy'):
+            return
+        self._ensure_translation().translate_current_selection()
+
+    def _on_text_selected(self, text: str, page_index: int, area) -> None:
+        if not self.ws.pages or self._in_arrange():
+            return
+        if getattr(self, '_closing', False) or getattr(self, '_task_dialog', None) is not None:
+            return
+        self._ensure_translation().on_text_selected(text, page_index, area)
+
+    def _on_text_selection_cleared(self) -> None:
+        controller = getattr(self, '_translation', None)
+        if controller is not None:
+            controller.on_text_cleared()
 
     def _set_pages_visible(self, on: bool) -> None:
         if hasattr(self, 'immersive'):
@@ -2569,8 +3161,23 @@ class MainWindow(QMainWindow):
         if panel is not None:
             if on and self.ws.pages and self._readable_painted:
                 self._ensure_tools()
-            panel.setVisible(on and bool(self.ws.pages) and not (
-                hasattr(self, 'immersive') and self.immersive.fullscreen))
+            show = on and bool(self.ws.pages) and not (
+                hasattr(self, 'immersive') and (self.immersive.fullscreen or self.immersive.borderless))
+            if show and getattr(self, 'act_translation', None) is not None and self.act_translation.isChecked():
+                self.act_translation.setChecked(False)
+            self._set_right_panel_visible(panel, show)
+            self._fit_workbench()
+
+    def _set_right_panel_visible(self, panel, show, *, expand=False):
+        opening = show and (panel.isHidden() or expand)
+        panel.setVisible(show)
+        if opening:
+            split = self.reader_split
+            index = split.indexOf(panel)
+            split.refresh()  # Apply the visibility change before checking the pane's width.
+            if split.sizes()[index] == 0:
+                # Both right panels share the trailing edge; reopen the collapsed handle.
+                split.moveSplitter(split.width() - split.handleWidth() - panel.minimumWidth(), index)
 
     @property
     def export_tools(self):
@@ -2598,18 +3205,22 @@ class MainWindow(QMainWindow):
             self._sync_controls()
 
     def _save_ui_preferences(self, *_):
+        if hasattr(self, 'immersive') and self.immersive.borderless:
+            return
         if not hasattr(self, '_window_settings'):
             return
         if hasattr(self, 'immersive') and self.immersive._syncing_visibility:
             return
-        for key, value in (('pagesVisible', self.act_pages.isChecked()),
+        pages_visible = (self.immersive._pages_visible
+                         if hasattr(self, 'immersive') and self.immersive.fullscreen
+                         else self.act_pages.isChecked())
+        for key, value in (('pagesVisible', pages_visible),
                            ('toolsVisible', self.act_tools.isChecked()),
                            ('sidebarMode', self.sidebar_mode.currentIndex()),
                            ('toolIndex', self._tool_index)):
             self._window_settings.setValue('mainWindow/' + key, value)
 
     def _restore_ui_preferences(self):
-        self.act_pages.setChecked(self._window_settings.value('mainWindow/pagesVisible', False, type=bool))
         self.act_tools.setChecked(self._window_settings.value('mainWindow/toolsVisible', False, type=bool))
         try:
             self._tool_index = max(-1, min(6, self._window_settings.value('mainWindow/toolIndex', 0, type=int)))
@@ -2621,18 +3232,44 @@ class MainWindow(QMainWindow):
             except (TypeError, ValueError):
                 index = 0
             widget.setCurrentIndex(index if 0 <= index < widget.count() else 0)
+        self.immersive.auto_action.setChecked(
+            self._window_settings.value('reading/sidebarAutoHide', True, type=bool))
+        self.act_pages.setChecked(self._window_settings.value('mainWindow/pagesVisible', False, type=bool))
+
+    def _default_reading_view(self):
+        layout = self._window_settings.value('reading/defaultLayout', 'single')
+        zoom = self._window_settings.value('reading/defaultZoomMode', 'page')
+        return (layout if layout in ('single', 'spread', 'four') else 'single',
+                zoom if zoom in ('page', 'width') else 'page')
+
+    def save_default_reading_view(self):
+        if not self.ws.pages or self._zoom_mode not in ('page', 'width'):
+            return
+        self._window_settings.setValue('reading/defaultLayout', self._reading_layout)
+        self._window_settings.setValue('reading/defaultZoomMode', self._zoom_mode)
+        self._window_settings.sync()
+        layout = self.reading_layout_actions[self._reading_layout].text()
+        zoom = self.reading_zoom_actions[self._zoom_mode].text()
+        self.statusBar().showMessage(tr('默认视图已设为：{p0} · {p1}；新打开的文档将使用此设置。', p0=f'{layout}', p1=f'{zoom}'), 6000)
 
     def reset_ui_preferences(self):
+        self.immersive.auto_action.setChecked(True)
+        self.immersive.reset_width()
+        self._window_settings.remove('reading/sidebarAutoHide')
         self.act_pages.setChecked(False)
         self.act_tools.setChecked(False)
+        self.act_translation.setChecked(False)
         self.sidebar_mode.setCurrentIndex(0)
         self._tool_index = 0
         if self._tools_ready:
             self._export_tools.setCurrentIndex(0)
+        self._window_settings.remove('reading/defaultLayout')
+        self._window_settings.remove('reading/defaultZoomMode')
         self._set_reading_layout('single')
+        self._set_zoom_mode('page')
         self.reading_orb.restore()
         self._save_ui_preferences()
-        self.statusBar().showMessage('界面已恢复默认，文档与存储设置保留。', 5000)
+        self.statusBar().showMessage(tr('界面已恢复默认，文档与存储设置保留。'), 5000)
 
     def _build(self) -> None:
         self._chrome_actions()
@@ -2662,36 +3299,21 @@ class MainWindow(QMainWindow):
         set_theme_style(self.render_progress,
             "QProgressBar { border: none; background: #DDEBE5; border-radius: 2px; }"
             "QProgressBar::chunk { background: #149587; border-radius: 2px; }")
-        self.render_label = QLabel("正在渲染页面", status_widgets)
+        self.render_label = QLabel(tr('正在渲染页面'), status_widgets)
         # Match the status message height so rendering does not resize the reader.
         set_theme_style(self.render_label, "font-size: 13px;")
         self.render_label.ensurePolished()
-        messages = ("正在打开 PDF", "正在渲染页面", "正在生成缩略图")
-        self.render_label.setFixedSize(
-            max(self.render_label.fontMetrics().horizontalAdvance(text) for text in messages) + 2,
-            self.render_label.sizeHint().height())
+        self._size_render_label()
         for widget in (self.render_label, self.render_progress):
             policy = widget.sizePolicy()
             policy.setRetainSizeWhenHidden(True)
             widget.setSizePolicy(policy)
         # addPermanentWidget 会自动显示未显式隐藏的控件并触发布局和字体测量。
-        # 空窗口先隐藏，渲染或保护提示真正需要时再显示。
+        # 空窗口先隐藏，渲染状态需要时再显示。
         self.render_label.hide()
         self.render_progress.hide()
         status_layout.addWidget(self.render_label)
         status_layout.addWidget(self.render_progress)
-        self.protection_label = QLabel(status_widgets)
-        self.protection_label.setObjectName("hint")
-        self.protection_label.setWordWrap(True)
-        self.protection_label.hide()
-        status_layout.addWidget(self.protection_label)
-        self.protection_copy_button = QPushButton('制作影像副本…', status_widgets)
-        self.protection_copy_button.setAccessibleName('为无法确认签名结构的原件制作影像副本')
-        set_theme_style(self.protection_copy_button, 'min-height: 0px; padding: 4px 8px;')
-        self.protection_copy_button.setMinimumWidth(self.protection_copy_button.sizeHint().width())
-        self.protection_copy_button.clicked.connect(lambda: self.rasterize_document(recovery=True))
-        self.protection_copy_button.hide()
-        status_layout.addWidget(self.protection_copy_button)
         # 一次注册，避免 QStatusBar 为每个控件重复重建整个布局。
         self.statusBar().addPermanentWidget(status_widgets)
         self.update_notice_button = QToolButton(self.statusBar())
@@ -2702,10 +3324,20 @@ class MainWindow(QMainWindow):
             QToolButton#updateNotice:hover { background: #DCEDE2; }
             QToolButton#updateNotice:focus { border: 2px solid #0F766E; }
         ''')
-        self.update_notice_button.setAccessibleName("查看新版本的更新内容")
+        self.update_notice_button.setAccessibleName(tr('查看新版本的更新内容'))
+        self.update_notice_button.setToolTip(tr('在软件内查看本次更新内容与下载入口'))
         self.update_notice_button.clicked.connect(self.show_updates)
         self.update_notice_button.hide()
         self.statusBar().addPermanentWidget(self.update_notice_button)
+        self._export_notice = self._build_export_notice()
+        self.statusBar().addPermanentWidget(self._export_notice)
+        self.undo_delete = QPushButton(tr('撤销删除'))
+        self.undo_delete.setObjectName('undoDelete')
+        self.undo_delete.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.undo_delete.setFixedHeight(24)
+        self.undo_delete.clicked.connect(self.undo_action_trigger)
+        self.statusBar().addPermanentWidget(self.undo_delete)
+        self.undo_delete.hide()
         # 只在真的忙的时候轮询，空闲就停表。
         self._render_status_timer = QTimer(self)
         self._render_status_timer.setInterval(120)
@@ -2720,122 +3352,158 @@ class MainWindow(QMainWindow):
         self._render_hide_timer.timeout.connect(self._hide_render_progress)
         self.model.busy.connect(self._note_render_busy)
         self.setMenuWidget(TitleBar(self))
-        file_menu = self._menubar.addMenu("文件")
-        self.open_action = self._act("打开 PDF / OFD / 图片", self.open_files, QKeySequence.StandardKey.Open)
+        file_menu = CommandMenu.add_to(self._menubar, tr('文件'))
+        self.open_action = self._act(tr('打开 PDF / OFD / 图片'), self.open_files)
         file_menu.addAction(self.open_action)
+        self.new_window_action = self._act(tr('新建窗口'), lambda: self.open_new_window())
+        self.new_window_action.setStatusTip(tr('打开一个独立的纸序 PDF 窗口，便于并排核对不同文档'))
+        file_menu.addAction(self.new_window_action)
+        recent_action = self._act(tr('最近阅读记录…'), self.manage_reading_history)
+        recent_action.setEnabled(self.reading_history.enabled)
+        self.reading_history.enabled_changed.connect(recent_action.setEnabled)
+        file_menu.addAction(recent_action)
         file_menu.addSeparator()
-        self.save_action = self._act("保存", self.save, QKeySequence.StandardKey.Save)
-        self.save_as_action = self._act("另存为", lambda: self.save(True), QKeySequence.StandardKey.SaveAs)
-        self.close_file_action = self._act("关闭当前文件", self.close_current_file, QKeySequence("Ctrl+W"))
-        self.close_file_action.setStatusTip("关闭当前文件并返回首页")
+        self.save_action = self._act(tr('保存'), self.save)
+        self.save_as_action = self._act(tr('另存为'), lambda: self.save(True))
+        self.close_file_action = self._act(tr('关闭当前文件'), self.close_current_file)
+        self.close_file_action.setStatusTip(tr('关闭当前文件并返回首页'))
         for action in (self.save_action, self.save_as_action, self.close_file_action):
             file_menu.addAction(action)
         file_menu.addSeparator()
-        self.print_action = self._act("打印", self.print_document, QKeySequence.StandardKey.Print)
+        self.print_action = self._act(tr('打印'), self.print_document)
         file_menu.addAction(self.print_action)
+        file_menu.addAction(self._act(tr('批量打印'), self.batch_print_documents))
         file_menu.addSeparator()
-        self.storage_action = self._act('存储管理…', self.manage_storage)
-        self.storage_action.setStatusTip('查看 OCR、缓存和输出位置，选择保存目录或清理旧文件')
-        settings_menu=file_menu.addMenu("应用设置")
-        settings_menu.addAction(self.storage_action)
-        if sys.platform == "win32":
-            if portable_root() is not None:
-                settings_menu.addAction(self._act('右键快捷工具…', self.manage_context_menus))
-            settings_menu.addAction(self._act("设为默认 PDF 应用…", self.choose_default_application))
+        self.settings_action = self._act(tr('应用设置'), lambda: self.open_settings('general'))
+        self.settings_action.setStatusTip(tr('集中管理常规、保存、存储、翻译、快捷键与更新设置'))
+        file_menu.addAction(self.settings_action)
         file_menu.addSeparator()
-        file_menu.addAction(self._act("退出", self.close))
-        edit = self._menubar.addMenu("编辑")
-        self.undo_action = self.undo_group.createUndoAction(self, "撤销")
-        self.undo_action.setShortcut(QKeySequence.StandardKey.Undo)
-        self.redo_action = self.undo_group.createRedoAction(self, "重做")
-        self.redo_action.setShortcut(QKeySequence.StandardKey.Redo)
+        file_menu.addAction(self._act(tr('退出'), self.close))
+        edit = CommandMenu.add_to(self._menubar, tr('编辑'))
+        self.undo_action = self.undo_group.createUndoAction(self, tr('撤销'))
+        self.redo_action = self.undo_group.createRedoAction(self, tr('重做'))
         edit.addAction(self.undo_action)
         edit.addAction(self.redo_action)
-        self.copy_pages_action = self._act('复制页面', self.copy_pages, QKeySequence.StandardKey.Copy)
+        edit.addSeparator()
+        self.copy_pages_action = self._act(tr('复制页面'), self.copy_pages)
         self.copy_pages_action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self.copy_pages_action.setStatusTip('复制所选页面，可粘贴到本文件或本窗口的其他标签页。')
+        self.copy_pages_action.setStatusTip(tr('复制所选页面，可粘贴到本文件或本窗口的其他标签页。'))
         for page_view in (self.left_view,self.arrange_view):
             page_view.addAction(self.copy_pages_action)
         edit.addAction(self.copy_pages_action)
-        self.paste_pages_action = self._act('粘贴为页面', self.paste_pages, QKeySequence.StandardKey.Paste)
-        self.paste_pages_action.setStatusTip('将复制的 PDF、图片文件或截图粘贴为新页面；可先点击缩略图或页面间隙。')
+        self.paste_pages_action = self._act(tr('粘贴为页面'), self.paste_pages)
+        self.paste_pages_action.setStatusTip(tr('将复制的 PDF、图片文件或截图粘贴为新页面；可先点击缩略图或页面间隙。'))
         edit.addAction(self.paste_pages_action)
-        edit.addSeparator()
-        edit.addAction(self._act("全选", self.select_all_pages, QKeySequence.StandardKey.SelectAll))
+        self.select_all_action = self._act(tr('全选'), self._select_all_in_focus)
+        edit.addAction(self.select_all_action)
         edit.addAction(self.find_action)
-        edit.addSeparator()
-        edit.addAction(self._act("审阅与文字修正…", self.open_annotation_tools))
-        self.capture_action = self._act("框选导出图片…", lambda: self.region_capture.begin(),
-                                        QKeySequence("Ctrl+Shift+C"))
-        self.capture_action.setIcon(toolbar_icon('annotation-select'))
-        self.capture_action.setToolTip('框选原文，连同批注说明复制或保存为图片（Ctrl+Shift+C）')
-        edit.addAction(self.capture_action)
-        edit.addSeparator()
-        self.insert_action = self._act("插入页面…", self.insert_files)
-        self.append_action = self._act("合并文件…", self.append_files)
-        self.delete_action = self._act("删除页面", self.delete_pages)
-        tools = self._menubar.addMenu("页面")
-        tools.addActions([self.insert_action,self.append_action])
-        tools.addSeparator()
-        self.extract_action = self._act("提取页面…", lambda: self.open_export_tool(0))
-        self.split_action = self._act("拆分文件…", lambda: self.open_export_tool(1))
-        self.split_page_action = self._act("分割单页…", self.split_selected_page)
-        tools.addActions([self.extract_action,self.split_action,self.split_page_action])
-        tools.addSeparator()
-        self.page_size_action = self._act('调整页面大小…', self.resize_pages)
-        tools.addAction(self.page_size_action)
-        rotation=tools.addMenu('旋转页面')
-        self.page_rotate_actions=[self._act('向左旋转 90°',lambda:self.rotate(-90)),
-                                  self._act('向右旋转 90°',lambda:self.rotate(90))]
-        rotation.addActions(self.page_rotate_actions)
-        tools.addAction(self.delete_action)
-        document = self._menubar.addMenu('文档')
-        self.signature_info_action = self._act('签名与保护信息…', self.show_signature_info)
-        document.addAction(self.signature_info_action)
-        document.addSeparator()
-        self.page_numbers_action=self._act('页码处理…',self.open_page_numbers)
-        self.watermark_action = self._act("水印…", self.open_watermarks)
-        self.seam_stamp_action = self._act('骑缝章…', self.open_seam_stamps)
-        self.annot_crop_action = self._act('区域摘录…', self.open_annotation_crop)
-        document.addActions([self.page_numbers_action,self.watermark_action,
-                             self.seam_stamp_action,self.annot_crop_action])
-        document.addSeparator()
-        compression=document.addMenu('压缩')
-        self.compress_action = self._act("压缩 PDF…", lambda: self.open_export_tool(3))
-        self.image_compress_action=self._act('压缩图片…',self.compress_image_file)
-        compression.addActions([self.compress_action,self.image_compress_action])
-        security=document.addMenu('安全与副本')
-        self.encrypt_action = self._act("加密另存…", self.encrypt_copy)
-        self.decrypt_action = self._act("解密另存…", self.decrypt_copy)
-        self.editable_action = self._act("制作可编辑副本…", self.editable_copy)
-        security.addActions([self.encrypt_action,self.decrypt_action,self.editable_action])
-        scans=self._menubar.addMenu('扫描')
-        self.whiten_action = self._act('扫描件增强…', self.open_whitening)
-        self.deskew_action = self._act('扫描纠偏…', self.open_deskew)
-        self.ocr_action = self._act("文字识别（OCR）…", self.open_ocr)
-        scans.addActions([self.whiten_action,self.deskew_action,self.ocr_action])
-        convert = self._menubar.addMenu("转换")
-        convert.addAction(self._act("Word 转 PDF…", self.open_word_converter))
-        convert.addAction(self._act("图片转 PDF…", self.images_to_pdf))
-        convert.addAction(self._act("Markdown 转 PDF…", self.convert_markdown))
-        convert.addSeparator()
-        convert.addAction(self._act("PDF 转 Word…", lambda: self.open_word_converter(direction="pdf_to_word")))
-        self.convert_action = self._act("PDF 转 Excel…", lambda: self.open_export_tool(2))
-        self.image_export_action = self._act("PDF 转图片…", lambda: self.open_export_tool(5))
-        self.raster_action = self._act('PDF 转图片版…', self.rasterize_document)
+        edit.addSection(tr('审阅与框选处理'))
+        edit.addAction(self._act(tr('审阅与文字修正…'), self.open_annotation_tools))
+        self.capture_menu = CommandMenu.add_to(edit, tr('框选图片'))
+        self.capture_action = self._act(tr('预览／另存为 PNG'), lambda: self.region_capture.begin_after_menu(copy_only=False))
+        self.capture_action.setIcon(toolbar_icon('image'))
+        self.capture_action.setToolTip(tr('框选原文，连同批注说明复制或保存为图片'))
+        self.capture_copy_action = self._act(tr('框选并复制图片'), lambda: self.region_capture.begin_after_menu(copy_only=True))
+        self.capture_copy_action.setIcon(toolbar_icon('copy'))
+        self.capture_copy_action.setToolTip(tr('框选原文，连同批注说明直接复制为图片，不打开预览'))
+        self.capture_menu.addActions([self.capture_copy_action, self.capture_action])
+        self.region_translate_action = self._act(tr('框选翻译…'), self.begin_region_translate)
+        self.region_translate_action.setIcon(toolbar_icon('region-translate'))
+        self.region_translate_action.setToolTip(tr('框选原文、图表或扫描区域，自动提取文字或本地 OCR 并翻译'))
+        edit.addAction(self.region_translate_action)
+        self.annot_crop_action = self._act(tr('区域摘录…'), self.open_annotation_crop)
+        edit.addAction(self.annot_crop_action)
+
+        self.insert_action = self._act(tr('插入页面…'), self.insert_files)
+        self.append_action = self._act(tr('合并文件…'), self.append_files)
+        self.merge_open_action = self._act(tr('合并已打开文件'), self.merge_open_files)
+        self.merge_open_action.setIcon(toolbar_icon('merge'))
+        self.merge_open_action.setToolTip(tr('勾选已打开的 PDF，默认合并另存，也可覆盖指定文件'))
+        self.merge_open_action.setEnabled(False)
+        self.delete_action = self._act(tr('删除页面'), self.delete_pages)
+        pages = CommandMenu.add_to(self._menubar, tr('页面'))
+        pages.addSection(tr('合并与插入'))
+        pages.addActions([self.insert_action, self.append_action, self.merge_open_action])
+        pages.addAction(self._act(tr('交叉合并两个 PDF…'), self.interleave_files))
+        pages.addSection(tr('拆分与提取'))
+        self.extract_action = self._act(tr('提取页面…'), lambda: self.open_export_tool(0))
+        self.split_action = self._act(tr('拆分文件…'), lambda: self.open_export_tool(1))
+        self.split_page_action = self._act(tr('分割页面…'), self.split_selected_page)
+        pages.addActions([self.extract_action, self.split_action, self.split_page_action])
+        pages.addSection(tr('版面与旋转'))
+        self.page_crop_action = self._act(tr('批量裁剪…'), self.crop_pages)
+        pages.addAction(self.page_crop_action)
+        self.page_size_action = self._act(tr('调整页面大小…'), self.resize_pages)
+        self.page_numbers_action = self._act(tr('页码处理…'), self.open_page_numbers)
+        self.page_rotate_actions = [self._act(tr('向左旋转 90°'), lambda: self.rotate(-90)),
+                                    self._act(tr('向右旋转 90°'), lambda: self.rotate(90))]
+        pages.addActions([self.page_size_action, self.page_numbers_action, *self.page_rotate_actions])
+        pages.addSeparator()
+        pages.addAction(self.delete_action)
+
+        tools = CommandMenu.add_to(self._menubar, tr('工具'))
+        tools.addSection(tr('扫描件处理与识别'))
+        self.whiten_action = self._act(tr('扫描件增强…'), self.open_whitening)
+        self.deskew_action = self._act(tr('扫描纠偏…'), self.open_deskew)
+        self.color_cleanup_action = self._act(tr('去除彩色笔迹…'), self.open_color_cleanup)
+        self.ocr_action = self._act(tr('文字识别（OCR）…'), self.open_ocr)
+        self.ocr_action.enabledChanged.connect(self.search_bar.update_feedback)
+        tools.addActions([self.whiten_action, self.deskew_action, self.color_cleanup_action, self.ocr_action])
+        tools.addSection(tr('印记与核对'))
+        self.watermark_action = self._act(tr('水印…'), self.open_watermarks)
+        self.seam_stamp_action = self._act(tr('盖章…'), self.open_seam_stamps)
+        self.seam_stamp_action.setToolTip(tr('在当前页盖一枚章，也可多页盖章或做骑缝章'))
+        self.seam_stamp_action.setStatusTip(tr('在当前页盖一枚章，也可多页盖章或做骑缝章'))
+        tools.addActions([self.watermark_action, self.seam_stamp_action])
+        tools.addAction(self._act(tr('两份 PDF 对比（实验）…'), self.open_pdf_compare))
+        tools.addSection(tr('压缩与安全'))
+        self.compress_action = self._act(tr('压缩 PDF…'), self.compress_pdf)
+        self.signature_info_action = self._act(tr('签名与保护信息…'), self.show_signature_info)
+        tools.addActions([self.compress_action, self.signature_info_action])
+        security = CommandMenu.add_to(tools, tr('安全与副本'))
+        self.encrypt_action = self._act(tr('加密另存…'), self.encrypt_copy)
+        self.decrypt_action = self._act(tr('解密另存…'), self.decrypt_copy)
+        self.editable_action = self._act(tr('制作可编辑副本…'), self.editable_copy)
+        security.addActions([self.encrypt_action, self.decrypt_action, self.editable_action])
+
+        convert = CommandMenu.add_to(self._menubar, tr('转换'))
+        convert.addSection(tr('转为 PDF'))
+        convert.addAction(self._act(tr('Word 转 PDF…'), self.open_word_converter))
+        convert.addAction(self._act(tr('图片转 PDF…'), self.images_to_pdf))
+        convert.addAction(self._act(tr('Markdown 转 PDF…'), self.convert_markdown))
+        convert.addSection(tr('从 PDF 导出'))
+        self.pdf_word_action = self._act(tr('PDF 转 Word…'), lambda: self.open_word_converter(direction="pdf_to_word"))
+        convert.addAction(self.pdf_word_action)
+        self.convert_action = self._act(tr('PDF 转 Excel…'), lambda: self.convert_to_excel(choose_settings=True))
+        self.image_export_action = self._act(tr('PDF 转图片…'), self.pdf_to_images)
+        self.raster_action = self._act(tr('PDF 转图片版…'), self.rasterize_document)
         convert.addAction(self.convert_action)
-        convert.addAction(self._act("PDF 转 TXT…", self.export_text))
+        self.text_export_action = self._act(tr('PDF 转 TXT…'), self.export_text)
+        convert.addAction(self.text_export_action)
         convert.addAction(self.image_export_action)
         convert.addAction(self.raster_action)
-        view = self._menubar.addMenu("视图")
-        view.addAction(self._act("阅读", lambda: self.stack.setCurrentIndex(0)))
-        view.addAction(self._act("整理页面", lambda: self.stack.setCurrentIndex(1)))
-        self.outline_action = self._act("大纲书签", self.open_outline, QKeySequence('Ctrl+Shift+B'))
-        view.addAction(self.outline_action)
+        convert.addSection(tr('独立图片工具'))
+        self.image_compress_action = self._act(tr('压缩图片…'), self.compress_image_file)
+        convert.addAction(self.image_compress_action)
+
+        self.view_menu = view = CommandMenu.add_to(self._menubar, tr('视图'))
+        self.mode_section = view.addSection(tr('工作模式'))
+        mode_group = QActionGroup(self)
+        self.reading_mode_action = self._act(tr('阅读模式'), lambda: self.set_work_mode(0))
+        self.arrange_mode_action = self._act(tr('整理页面'), lambda: self.set_work_mode(1))
+        for action in (self.reading_mode_action, self.arrange_mode_action):
+            action.setCheckable(True)
+            mode_group.addAction(action)
+            view.addAction(action)
+        self.reading_mode_action.setChecked(True)
+        self.toggle_mode_action = self._act(tr('切换阅读／整理页面'), self.toggle_reading_mode)
+        self.fit_view_action = self._act(tr('恢复缩略图默认大小'), self.zoom_fit)
         view.addSeparator()
-        view.addMenu(self.reading_settings_menu)
-        self.theme_menu = view.addMenu("界面主题")
+        view.addMenu(self.reading_layout_menu)
+        view.addActions([self.reading_colors_action, self.restore_reading_colors_action])
+        self.theme_menu = CommandMenu.add_to(view, tr('界面主题'))
         self.theme_menu.setObjectName("themeMenu")
+        self.theme_menu.setMinimumWidth(220)
         self.theme_menu.setToolTipsVisible(True)
         set_theme_style(self.theme_menu, '''
             QMenu#themeMenu::item:checked {
@@ -2846,34 +3514,42 @@ class MainWindow(QMainWindow):
         self.theme_group.setExclusive(True)
         self.theme_actions = {}
         for theme in THEMES:
-            label = theme.name + ("（默认）" if theme.key == "graphite" else "（深色）" if theme.key == "night" else "")
+            label = (
+                tr('石墨（默认）') if theme.key == "graphite"
+                else tr('夜航（深色）') if theme.key == "night"
+                else tr(theme.name)
+            )
             action = QAction(theme_swatch(theme), label, self)
             action.setCheckable(True)
             action.setData(theme.key)
-            action.setToolTip(theme.description)
-            action.setStatusTip(theme.description + "，点击立即切换并自动保存。")
+            action.setToolTip(tr(theme.description))
+            action.setStatusTip(tr(theme.description) + tr('，点击立即切换并自动保存。'))
             action.triggered.connect(lambda checked=False, key=theme.key: self.change_theme(key))
             self.theme_group.addAction(action)
             self.theme_menu.addAction(action)
             self.theme_actions[theme.key] = action
-        view.addSeparator()
-        view.addAction(self.act_pages)
-        view.addAction(self.act_tools)
-        view.addSeparator()
-        zoom_menu=view.addMenu('缩放')
-        zoom_menu.addAction(self._act("放大", self.zoom_in, QKeySequence.StandardKey.ZoomIn))
-        zoom_menu.addAction(self._act("缩小", self.zoom_out, QKeySequence.StandardKey.ZoomOut))
-        zoom_menu.addAction(self._act("适合宽度", self.zoom_fit, QKeySequence("Ctrl+0")))
-        restore=view.addMenu('界面恢复')
-        restore.addAction(self.reading_orb.restore_action)
-        restore.addAction(self._act('恢复界面布局',self.reset_ui_preferences))
-        self.about_action = self._act("关于", self.show_about)
-        self.about_action.setStatusTip("查看版本、检查更新、项目地址与赞赏信息")
-        self._menubar.addAction(self.about_action)
+        view.addSection(tr('侧栏与面板'))
+        self.outline_action = self._act(tr('大纲书签'), self.open_outline)
+        self.attachments_action = self._act(tr('附件'), self.open_attachments)
+        view.addActions([self.act_pages, self.outline_action, self.attachments_action,
+                         self.act_tools, self.act_translation])
+        help_menu = self.help_menu
+        self.quick_start_action = self._act(tr('操作指南'), self.show_quick_start)
+        self.quick_start_action.setStatusTip(tr('查看拖入文件、缩放、移动页面与侧栏的常用操作'))
+        self.feature_overview_action = self._act(tr('功能全览'), self.show_feature_overview)
+        self.contribution_action = self._act(tr('贡献者致谢'), self.show_contributions)
+        self.contribution_action.setStatusTip(tr('感谢为项目提供建议和问题反馈的朋友'))
+        self.about_action = self._act(tr('关于{p0}', p0=tr(APP_NAME)), self.show_about)
+        self.about_action.setStatusTip(tr('查看版本、检查更新、项目地址与赞赏信息'))
+        help_menu.addActions([self.quick_start_action, self.feature_overview_action, self.contribution_action])
+        help_menu.addSeparator()
+        help_menu.addAction(self.about_action)
         root = QWidget()
         layout = QVBoxLayout(root)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
+        self.find_command_action = self._act(tr('查找功能'), self.show_command_search)
+        self.find_command_action.setIcon(toolbar_icon('more-horizontal'))
         self.workbench_bar = self._workbench_bar()
         layout.addWidget(self.workbench_bar)
         self.tab_bar = DocumentTabBar(self)
@@ -2883,15 +3559,88 @@ class MainWindow(QMainWindow):
         self.stack.currentChanged.connect(self._sync_mode)
         from app.immersivereading import ImmersiveReading
         self.immersive = ImmersiveReading(self)
-        view.addSeparator()
-        view.addAction(self.immersive.fullscreen_action)
         view.addAction(self.immersive.auto_action)
-        self.reading_settings_menu.addSeparator()
-        self.reading_settings_menu.addAction(self.immersive.fullscreen_action)
-        self.reading_settings_menu.addAction(self.immersive.auto_action)
+        view.addSection(tr('专注阅读与界面'))
+        view.addActions([self.immersive.fullscreen_action, self.immersive.borderless_action,
+                         self.reading_orb.visibility_action])
+        view.addAction(self._act(tr('恢复界面布局'), self.reset_ui_preferences))
+        orb_menu = self.reading_orb.settings_menu
+        orb_menu.addSeparator()
+        orb_menu.addActions([self.immersive.fullscreen_action, self.immersive.borderless_action,
+                             self.immersive.auto_action])
+        orb_menu.addSeparator()
+        orb_menu.addAction(self.reading_orb.hide_action)
         self.addAction(self.act_pages)
         self.addAction(self.outline_action)
         QApplication.instance().installEventFilter(self)
+
+    def show_command_search(self):
+        if not hasattr(self, 'command_search'):
+            from app.commandui import CommandSearch
+            self.command_search = CommandSearch(self)
+        self.command_search.open()
+
+    def show_first_run_guide(self) -> None:
+        if (self._closing or not self.isVisible()
+                or getattr(self, '_contribution_intro', None) is not None):
+            return
+        contributions_seen = self._window_settings.value('onboarding/contributionsV1Seen', False, type=bool)
+        if contributions_seen and self._window_settings.value('onboarding/quickStartSeen', False, type=bool):
+            return
+        if (self._opening_paths or self._saving or getattr(self, '_task_dialog', None)
+                or QApplication.activeModalWidget() or QApplication.activePopupWidget()):
+            QTimer.singleShot(400, self.show_first_run_guide)
+            return
+        if not contributions_seen:
+            from app.contributionui import ContributionDialog
+            self._contribution_intro = ContributionDialog(self, first_run=True)
+            self._contribution_intro.finished.connect(self._finish_contribution_intro)
+            self._contribution_intro.open()
+            return
+        self.show_quick_start()
+
+    def _remember_contributions(self) -> None:
+        # A milestone receipt, deliberately independent of later app versions.
+        self._window_settings.setValue('onboarding/contributionsV1Seen', True)
+        self._window_settings.sync()
+
+    def _finish_contribution_intro(self, _result) -> None:
+        self._remember_contributions()
+        self._contribution_intro.deleteLater()
+        self._contribution_intro = None
+        QTimer.singleShot(0, self.show_first_run_guide)
+
+    def show_quick_start(self) -> None:
+        dialog = getattr(self, '_quick_start_dialog', None)
+        if dialog is not None:
+            dialog.raise_()
+            dialog.activateWindow()
+            return
+        from app.quickstartui import QuickStartDialog
+        self._quick_start_dialog = QuickStartDialog(self)
+        self._quick_start_dialog.finished.connect(self._finish_quick_start)
+        self._quick_start_dialog.open()
+
+    def _finish_quick_start(self, _result) -> None:
+        self._window_settings.setValue('onboarding/quickStartSeen', True)
+        self._window_settings.sync()
+        self._quick_start_dialog.deleteLater()
+        self._quick_start_dialog = None
+
+    def show_feature_overview(self) -> None:
+        from PyQt6.QtCore import QUrl
+        from PyQt6.QtGui import QDesktopServices
+
+        overview = Path(__file__).resolve().parents[1] / 'docs' / 'features.html'
+        if not overview.is_file() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(overview))):
+            QMessageBox.warning(self, tr('功能全览'), tr('无法打开功能全览。请检查安装文件和默认浏览器设置。'))
+
+    def show_contributions(self) -> None:
+        from app.contributionui import ContributionDialog
+        dialog = ContributionDialog(self)
+        dialog.exec()
+        self._remember_contributions()
+        dialog.deleteLater()
 
     def show_about(self) -> None:
         from app.aboutui import AboutDialog
@@ -2899,10 +3648,83 @@ class MainWindow(QMainWindow):
         dialog.exec()
         dialog.deleteLater()
 
+    def open_settings(self, tab: str = 'general') -> None:
+        from app.settingsui import SettingsCenterDialog
+        dialog = SettingsCenterDialog(self, initial_tab=tab)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
+    def sync_window_open_mode(self) -> None:
+        from app.instance import InstanceRouter, opens_in_new_window
+        if opens_in_new_window(self._window_settings):
+            if self._instance_router is not None:
+                self._instance_router.stop_accepting()
+                self._instance_router = None
+            return
+        if self._instance_router is None and not self._closing:
+            app = QApplication.instance()
+            if app is not None:
+                router = InstanceRouter(app)
+                if router.try_attach_if_available(self):
+                    self._instance_router = router
+                else:
+                    router.close()
+
+    def open_new_window(self, paths: list[str] | None = None) -> bool:
+        if isinstance(paths, bool):
+            paths = None
+        from app.instance import launch_new_window
+        try:
+            launch_new_window(paths)
+            return True
+        except OSError as exc:
+            QMessageBox.warning(self, tr('无法新建窗口'), str(exc))
+            return False
+
+    def open_tab_in_new_window(self, tab_id: int, *, close_source: bool = False) -> bool:
+        tab = self._get_tab(tab_id)
+        if tab is None or not tab.ws.path or not os.path.isfile(tab.ws.path):
+            self.statusBar().showMessage(tr('请先保存当前文档，再在新窗口中打开。'), 5000)
+            return False
+        if self.store.is_temporary_source(tab.ws.path):
+            self.statusBar().showMessage(tr('请先另存附件，再在新窗口中打开。'), 5000)
+            return False
+        if close_source:
+            if len(self._tabs) <= 1:
+                return False
+            if tab.ws.dirty:
+                self.statusBar().showMessage(tr('当前标签页有未保存修改，请先保存后再移至新窗口。'), 5000)
+                return False
+        if not self.open_new_window([tab.ws.path]):
+            return False
+        if close_source:
+            if not self.close_tab(tab_id):
+                return False
+            self.statusBar().showMessage(tr('已在新窗口中打开此文档。'), 4000)
+        elif tab.ws.dirty:
+            self.statusBar().showMessage(tr('已在新窗口打开已保存的原文件。'), 5000)
+        else:
+            self.statusBar().showMessage(tr('已在新窗口中打开此文档。'), 4000)
+        return True
+
+    def close_other_tabs(self, keep_tab_id: int) -> None:
+        other_ids = [tab.tab_id for tab in self._tabs if tab.tab_id != keep_tab_id]
+        for tid in other_ids:
+            if not self.close_tab(tid):
+                break
+
+    def configure_language(self):
+        self.open_settings('general')
+
+    def configure_updates(self) -> None:
+        self.open_settings('system')
+
     def change_theme(self, key: str) -> None:
         saved = theme_manager().apply(key, self._window_settings)
         theme = current_theme()
-        message = f"已切换为“{theme.name}”主题，下次打开时继续使用。" if saved else f"已切换为“{theme.name}”主题，但无法保存设置，本次运行有效。"
+        message = tr('已切换为“{p0}”主题，下次打开时继续使用。', p0=tr(theme.name)) if saved else tr('已切换为“{p0}”主题，但无法保存设置，本次运行有效。', p0=tr(theme.name))
         self.statusBar().showMessage(message, 5000)
 
     def _sync_theme_controls(self, *_args) -> None:
@@ -2910,43 +3732,68 @@ class MainWindow(QMainWindow):
         for key, action in self.theme_actions.items():
             action.setChecked(key == theme.key)
         self.theme_button.setIcon(theme_swatch(theme))
-        self.theme_button.setToolTip(f"界面主题：{theme.name}，点击切换")
-        self.theme_button.setAccessibleName(f"界面主题，当前为{theme.name}")
+        self.theme_button.setToolTip(tr('界面主题：{p0}，点击切换', p0=tr(theme.name)))
+        self.theme_button.setAccessibleName(tr('界面主题，当前为{p0}', p0=tr(theme.name)))
+        self._export_check.setPixmap(toolbar_icon('check', 'success', 15).pixmap(15))
+        self.preview_view.set_reading_colors(self._reading_colors)
+        self._size_render_label()
+
+    def _size_render_label(self) -> None:
+        messages = (tr('正在打开 PDF'), tr('正在渲染页面'), tr('正在生成缩略图'))
+        metrics = self.render_label.fontMetrics()
+        self.render_label.setFixedSize(
+            max(metrics.horizontalAdvance(text) for text in messages) + 2,
+            self.render_label.sizeHint().height(),
+        )
+
+    def configure_reading_colors(self):
+        from app.readingcolors import ReadingColorsDialog
+        dialog = ReadingColorsDialog(self, self._reading_colors, self.preview_view.set_reading_colors)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self._reading_colors = dialog.colors
+                self._reading_colors.save(self._window_settings)
+        finally:
+            self.preview_view.set_reading_colors(self._reading_colors)
+            self.restore_reading_colors_action.setEnabled(self._reading_colors.enabled)
+            if getattr(self, '_translation', None) is not None:
+                self._translation.refresh_colors()
+            dialog.deleteLater()
+
+    def restore_reading_colors(self):
+        self._reading_colors = replace(self._reading_colors, enabled=False)
+        self._reading_colors.save(self._window_settings)
+        self.preview_view.set_reading_colors(self._reading_colors)
+        self.restore_reading_colors_action.setEnabled(False)
+        if getattr(self, '_translation', None) is not None:
+            self._translation.refresh_colors()
+        self.statusBar().showMessage(tr('已恢复文档原色。'), 4000)
 
     def show_updates(self) -> None:
         from app.updateui import show_update_dialog
         show_update_dialog(self, self.updates)
 
     def _update_release_notice(self) -> None:
-        available = self.updates.update_available
-        self.update_notice_button.setText(f"查看更新 {self.updates.latest_tag}")
-        self.update_notice_button.setVisible(available)
-        self.update_notice_button.setToolTip("在软件内查看本次更新内容与下载入口")
-        self.about_action.setText("关于 · 有新版本" if available else "关于")
-        self.about_action.setStatusTip(
-            f"发现新版本 {self.updates.latest_tag}，可在“关于”中查看更新内容" if available
-            else "查看版本、检查更新、项目地址与赞赏信息")
-        if available and self._notified_update_tag != self.updates.latest_tag:
-            self._notified_update_tag = self.updates.latest_tag
-            self.statusBar().showMessage(f"发现新版本 {self.updates.latest_tag}，点击“查看更新”了解更新内容。", 15000)
+        show_notice = self.updates.reminders_enabled and self.updates.update_available
+        tag = self.updates.latest_tag
+        self.update_notice_button.setText(tr('查看更新 {p0}', p0=f'{tag}'))
+        self.update_notice_button.setVisible(show_notice)
+
+        message = tr('发现新版本 {p0}，点击“查看更新”了解更新内容。', p0=f'{tag}') if show_notice else ""
+        if message == self._notified_update_message:
+            return
+        status_bar = self.statusBar()
+        if message:
+            status_bar.showMessage(message, 15000)
+        elif status_bar.currentMessage() == self._notified_update_message:
+            status_bar.clearMessage()
+        self._notified_update_message = message
 
     def manage_storage(self) -> None:
-        from app.storageui import StorageDialog
-        try:
-            dialog = StorageDialog(self)
-            dialog.exec()
-            dialog.deleteLater()
-        except OSError as exc:
-            QMessageBox.warning(self, '存储管理', str(exc))
+        self.open_settings('storage')
 
     def manage_context_menus(self) -> None:
-        from app.contextmenuui import ContextMenuDialog
-        try:
-            dialog = ContextMenuDialog(self)
-            dialog.exec()
-            dialog.deleteLater()
-        except OSError as exc:
-            QMessageBox.warning(self, '右键快捷工具', str(exc))
+        self.open_settings('system')
 
     def _workbench_bar(self) -> QWidget:
         bar = QFrame()
@@ -2958,13 +3805,13 @@ class MainWindow(QMainWindow):
         set_theme_style(bar, "QFrame#workbench QToolButton { padding: 0; min-width: 26px; min-height: 26px; } QSpinBox { padding: 2px; min-height: 24px; }")
         actions = QHBoxLayout()
         actions.setSpacing(2)
-        for action, icon in (
-            (self.open_action, "folder-open"), (self.append_action, "folder-plus"),
-            (self.save_action, "save"), (self.save_as_action, "save-as"),
-            (self.print_action, "print"),
-            (self.undo_action, "undo"), (self.redo_action, "redo"),
+        for action, icon, source_size in (
+            (self.open_action, "document-open", ICON_PX), (self.append_action, "merge-files", ICON_PX),
+            (self.save_action, "save", ICON_PX), (self.save_as_action, "save-as", 20),
+            (self.print_action, "print", ICON_PX),
+            (self.undo_action, "undo", 20), (self.redo_action, "redo", 20),
         ):
-            button = self._icon_btn(icon, action.text(), action.trigger)
+            button = self._icon_btn(icon, action.text(), action.trigger, source_size=source_size)
             button.setFixedSize(28, 28)
             actions.addWidget(button)
             def sync(a=action, b=button):
@@ -2977,7 +3824,7 @@ class MainWindow(QMainWindow):
         layout.addSpacing(6)
         self.mode_switch = QFrame(bar)
         self.mode_switch.setObjectName('modeSwitch')
-        self.mode_switch.setAccessibleName('工作模式')
+        self.mode_switch.setAccessibleName(tr('工作模式'))
         self.mode_switch.setFixedHeight(32)
         modes = QHBoxLayout(self.mode_switch)
         modes.setContentsMargins(2, 1, 2, 1)
@@ -2986,12 +3833,12 @@ class MainWindow(QMainWindow):
         document.setSpacing(2)
         self.mode_group = QButtonGroup(self)
         self.mode_buttons = []
-        for index, (label, icon) in enumerate((("阅读", "book-open"), ("整理页面", "layout-grid"))):
+        for index, (label, icon) in enumerate(((tr('阅读'), "book-open"), (tr('整理页面'), "layout-grid"))):
             button = self._icon_btn(icon, label, lambda checked=False, i=index: self.stack.setCurrentIndex(i))
             button.setFixedSize(28, 28)
             button.setCheckable(True)
             button.setIcon(toolbar_icon(icon, '#4D6B67'))
-            button.setToolTip(f'{label}模式')
+            button.setToolTip(tr('{p0}模式', p0=f'{label}'))
             button.toggled.connect(lambda checked, b=button, name=icon:
                                    b.setIcon(toolbar_icon(name, '#FFFFFF' if checked else '#4D6B67')))
             self.mode_group.addButton(button, index)
@@ -3000,71 +3847,169 @@ class MainWindow(QMainWindow):
         self.mode_buttons[0].setChecked(True)
         layout.addWidget(self.mode_switch)
         layout.addSpacing(6)
-        self.review_button = self._icon_btn("pen", "审阅与文字修正", self.toggle_annotation_tools)
+        self.review_button = self._icon_btn("pen", tr('审阅与文字修正'), self.toggle_annotation_tools)
         self.review_button.setFixedSize(28, 28)
         self.review_button.setCheckable(True)
         document.addWidget(self.review_button)
         self.search_button = self._action_btn(self.find_action)
         self.search_button.setFixedSize(28, 28)
         document.addWidget(self.search_button)
+        self.translation_button = self._action_btn(self.act_translation)
+        self.translation_button.setFixedSize(28, 28)
+        document.addWidget(self.translation_button)
         self.document_name = QLabel(bar)
         self.document_name.setObjectName("documentName")
         self.document_name.setMinimumWidth(80)
         self.document_name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.document_name.hide()
-        self.save_state = QLabel(bar)
+        self.save_state = ElidedTitleLabel(parent=self.statusBar())
         self.save_state.setObjectName("saveState")
+        self.save_state.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        self.save_state.setFixedWidth(224)
+        self.save_state.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.statusBar().addPermanentWidget(self.save_state)
         self.save_state.hide()
         layout.addLayout(document)
         layout.addSpacing(6)
+        self.top_page_buttons = []
         for icon, label, slot in (
-            ("rotate-ccw", "左转所选页", lambda: self.rotate(-90)),
-            ("rotate-cw", "右转所选页", lambda: self.rotate(90)),
-            ("trash", "删除所选页", self.delete_pages),
-            ("scissors", "提取所选页", self.extract_selected),
+            ("page-rotate-left", tr('左转所选页'), lambda: self.rotate(-90)),
+            ("page-rotate-right", tr('右转所选页'), lambda: self.rotate(90)),
+            ("delete-page", tr('删除所选页'), self.delete_pages),
+            ("extract-pages", tr('提取所选页'), self.extract_selected),
         ):
-            button = self._icon_btn(icon, label, slot, danger=icon == "trash")
+            button = self._icon_btn(icon, label, slot, danger=icon == "delete-page", source_size=ICON_PX)
             button.setFixedSize(28, 28)
+            self.top_page_buttons.append(button)
             self._selection_buttons.append(button)
+            if icon == "delete-page":
+                self._delete_buttons.append(button)
             layout.addWidget(button)
-        self.split_tool_button = self._icon_btn("split", "拆分文件", lambda: self.open_export_tool(1))
-        self.convert_tool_button = self._icon_btn("table", "PDF 转 Excel", lambda: self.open_export_tool(2))
+        self.split_tool_button = self._icon_btn("split-file", tr('拆分文件'), self.open_split_popup, source_size=ICON_PX)
+        self.convert_tool_button = self._icon_btn("export-excel", tr('PDF 转 Excel'),
+                                                  lambda: self.open_export_tool(2), source_size=ICON_PX)
         for button in (self.split_tool_button, self.convert_tool_button):
             button.setFixedSize(28, 28)
             layout.addWidget(button)
+        self.merge_open_button = self._action_btn(self.merge_open_action)
+        self.merge_open_button.setFixedSize(28, 28)
+        self.merge_open_button.hide()
+        layout.addWidget(self.merge_open_button)
         layout.addStretch()
         layout.addWidget(self.navigation_bar)
-        for action in (self.act_pages, self.act_tools):
+        for action in (self.find_command_action, self.act_pages, self.act_tools):
             button = self._action_btn(action)
             button.setFixedSize(28, 28)
             layout.addWidget(button)
         self.theme_button = QToolButton(bar)
         self.theme_button.setObjectName("themeSwitch")
-        self.theme_button.setText("主题")
-        self.theme_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.theme_button.setIconSize(QSize(28, 14))
-        self.theme_button.setFixedSize(84, 28)
+        self.theme_button.setText(tr('主题'))
+        self.theme_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.theme_button.setIconSize(QSize(20, 12))
+        self.theme_button.setFixedSize(28, 28)
         self.theme_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.theme_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.theme_button.setMenu(self.theme_menu)
-        set_theme_style(self.theme_button, "QToolButton#themeSwitch { min-width: 0; min-height: 0; padding: 0 6px; }")
+        set_theme_style(self.theme_button, """
+            QToolButton#themeSwitch {
+                min-width: 26px; min-height: 26px; padding: 0; border: 1px solid transparent;
+            }
+            QToolButton#themeSwitch:focus { border-color: #0F766E; }
+            QToolButton#themeSwitch::menu-indicator { image: none; }
+        """)
         layout.addWidget(self.theme_button)
         return bar
 
+    def _fit_workbench(self):
+        if not hasattr(self, 'workbench_bar'):
+            return
+        arrange = self._in_arrange()
+        self.first_page.setVisible(self.width() >= 1050)
+        self.last_page.setVisible(self.width() >= 1050)
+        if self._arrange_ready and hasattr(self, '_arrange_commands'):
+            self._fit_arrange_commands()
+        editing_pages = not arrange and not self.act_tools.isChecked()
+        for button in self.top_page_buttons:
+            button.setVisible(editing_pages)
+        if editing_pages and self.width() < 1100 and (
+                self.page_total.sizeHint().width() > 45 or not self.merge_open_button.isHidden()):
+            # Leave the page field and large page counts intact. Commands stay in the Page menu.
+            for button in self.top_page_buttons:
+                button.hide()
+        for button in (self.review_button, self.search_button, self.translation_button):
+            button.setVisible(not arrange)
+        mode_widths = [b.fontMetrics().horizontalAdvance(b.accessibleName()) + 40 for b in self.mode_buttons]
+        available = self.width() - self.workbench_bar.layout().minimumSize().width()
+        show_text = (arrange or self.width() >= 1100) and (
+            sum(mode_widths) <= available + sum(b.minimumWidth() for b in self.mode_buttons) - 6)
+        for button, width in zip(self.mode_buttons, mode_widths):
+            button.setText(button.accessibleName() if show_text else '')
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon if show_text
+                                      else Qt.ToolButtonStyle.ToolButtonIconOnly)
+            button.setFixedSize(width if show_text else 28, 28)
+
     def open_export_tool(self, index: int) -> None:
         self._ensure_tools()
+        if index == 2 and not self.excel_options.range_mode.isChecked():
+            scope = preferred_scope(self.ws.target_indices(), len(self.ws.pages))
+            getattr(self.excel_options, scope).setChecked(True)
         self.stack.setCurrentIndex(0)
         self.act_tools.setChecked(True)
         self.export_tools.setCurrentIndex(index)
+
+    def open_split_popup(self) -> None:
+        if not self.split_tool_button.isEnabled():
+            return
+        self._ensure_tools()
+        if not hasattr(self, '_split_menu'):
+            from app.filesplitui import SplitOptions
+            self._split_menu = menu = QMenu(self)
+            menu.setAccessibleName(tr('拆分文件'))
+            options = SplitOptions(self._btn(tr('拆分到文件夹…'), self._split_from_popup, primary=True))
+            options.setMinimumWidth(320)
+            options.setContentsMargins(12, 12, 12, 12)
+            action = QWidgetAction(menu)
+            action.setDefaultWidget(options)
+            menu.addAction(action)
+            self._split_popup_options = options
+            options.changed.connect(lambda: self.split_options.copy_from(options))
+
+            def resize_popup():
+                options.layout().activate()
+                # QMenu caches widget action sizes until the action changes.
+                action.setData(options.sizeHint())
+                menu.adjustSize()
+
+            menu.aboutToShow.connect(resize_popup)
+            options.changed.connect(lambda: QTimer.singleShot(0, resize_popup))
+        self._split_popup_options.copy_from(self.split_options)
+        self._update_export_controls()
+        button = self.split_tool_button
+        self._split_menu.popup(button.mapToGlobal(QPoint(0, button.height() + 4)))
+        self._split_popup_options.mode_group.checkedButton().setFocus(Qt.FocusReason.PopupFocusReason)
+
+    def _split_from_popup(self) -> None:
+        self._split_menu.close()
+        self.split()
 
     def _sync_mode(self, index: int) -> None:
         if index == 1 and hasattr(self, 'immersive') and self.immersive.fullscreen:
             self.stack.setCurrentIndex(0)
             return
         if index == 1:
+            if self._zoom_animation_running():
+                self._zoom_animation.setCurrentTime(self._zoom_animation.duration())
             self._ensure_arrange()
         self.mode_buttons[index].setChecked(True)
-        self.navigation_bar.setVisible(bool(self.ws.pages) and index == 0)
+        (self.reading_mode_action, self.arrange_mode_action)[index].setChecked(True)
+        # Leave the window action registered in both modes. Only its menu entry changes.
+        if index == 1:
+            self.view_menu.insertAction(self.reading_layout_menu.menuAction(), self.fit_view_action)
+        else:
+            self.view_menu.removeAction(self.fit_view_action)
+        self.navigation_bar.setVisible(bool(self.ws.pages) and index == 0 and not (
+            hasattr(self, 'immersive') and self.immersive.borderless))
+        self._fit_workbench()
         if index == 1 and hasattr(self, "annotation_tools"):
             if self.annotation_tools.deactivate() is False:
                 self.stack.setCurrentIndex(0)
@@ -3081,6 +4026,11 @@ class MainWindow(QMainWindow):
             self.rendering._dispatch()
         self._prune_visible_thumbs()
         self._sync_selection()
+        if getattr(self, '_translation', None) is not None:
+            self._translation.set_panel_visible(self.act_translation.isChecked())
+            if index == 1:
+                self._translation.mini_bar.hide()
+                self._translation.region_tool.cancel()
         view = self.arrange_view if index else self.left_view
         current = self.ws.preview_index()
         if current is not None:
@@ -3088,21 +4038,20 @@ class MainWindow(QMainWindow):
 
     def _sync_controls(self) -> None:
         count = len(self.ws.pages)
+        self.attachments_action.setEnabled(bool(count))
+        self.outline_action.setEnabled(bool(count))
+        self.select_all_action.setEnabled(bool(count))
+        for mode, action in self.reading_layout_actions.items():
+            action.setChecked(mode == self._reading_layout)
+        for mode, action in self.reading_zoom_actions.items():
+            action.setChecked(mode == self._zoom_mode)
         read_only = self.store.operation_reason(self.ws.pages, "modify")
-        self._controls_read_only = bool(read_only)
+        self._controls_read_only_reason = read_only
         copy_reason = self.store.operation_reason(self.ws.pages, "copy")
-        protection = read_only or copy_reason or self.store.operation_reason(self.ws.pages, "print")
         ofd_copy = any(ref.source_path.lower().endswith('.ofd') for ref in self.ws.pages)
-        if ofd_copy and not protection:
-            protection = 'OFD 工作副本 · 原文件保留 · 保存时另存为 PDF'
-        self.protection_label.setText(protection)
-        self.protection_label.setVisible(bool(protection))
         self.signature_info_action.setEnabled(bool(count))
         unknown_signature = any(self.store._source(ref.source_id).safety.signature == 'unknown' for ref in self.ws.pages)
         raster_reason = self.store.operation_reason(self.ws.pages, 'raster_copy')
-        self.protection_copy_button.setVisible(unknown_signature)
-        self.protection_copy_button.setEnabled(bool(count) and not raster_reason)
-        self.protection_copy_button.setToolTip(raster_reason or '仅复制页面影像；原件不变，副本不保留签名效力。')
         self._sync_page_navigation()
         save_reason = read_only
         if read_only and any(page.edits for page in self.ws.pages):
@@ -3112,27 +4061,35 @@ class MainWindow(QMainWindow):
             action.setEnabled(bool(count) and not save_reason)
         self.close_file_action.setEnabled(bool(count) or bool(self.ws.path) or self.ws.dirty)
         self.compress_action.setEnabled(bool(count) and not read_only and not copy_reason)
-        self.ocr_action.setEnabled(bool(count) and not read_only and not copy_reason)
+        can_edit_content = bool(count) and not self.store.operation_reason(self.ws.pages, 'content_edit')
+        self.ocr_action.setEnabled(can_edit_content and not copy_reason)
         self.watermark_action.setEnabled(bool(count) and not self.store.operation_reason(self.ws.pages, "annotate"))
         self.image_export_action.setEnabled(bool(count) and not copy_reason)
-        self.capture_action.setEnabled(bool(count) and not copy_reason)
+        self.text_export_action.setEnabled(bool(count) and not copy_reason)
+        can_capture = bool(count) and not copy_reason
+        for action in (self.capture_menu.menuAction(), self.capture_action, self.capture_copy_action):
+            action.setEnabled(can_capture)
+        self.region_translate_action.setEnabled(bool(count) and not copy_reason)
+        self.act_translation.setEnabled(bool(count) and not copy_reason)
+        if not count or copy_reason:
+            self.act_translation.setChecked(False)
         self.annot_crop_action.setEnabled(bool(count) and not copy_reason)
         self.raster_action.setEnabled(bool(count) and not raster_reason)
         self.encrypt_action.setEnabled(bool(count) and not read_only)
         sources = [self.store._source(sid) for sid in dict.fromkeys(ref.source_id for ref in self.ws.pages)]
         encrypted = any(source.safety.encrypted for source in sources)
         signature_reason = next((source.safety.read_only_reason for source in sources
-                                 if source.safety.signature != "none"), "")
-        decrypt_hint = ("请先打开加密 PDF。" if not count else
-                        signature_reason or ("另存未加密副本；有权限限制时需输入管理密码。" if encrypted
-                                             else "当前文档未加密，无需解密。"))
+                                 if source.safety.signature in ('pending', 'unknown')), "")
+        decrypt_hint = (tr('请先打开加密 PDF。') if not count else
+                        signature_reason or (tr('另存未加密副本；有权限限制时需输入管理密码。') if encrypted
+                                             else tr('当前文档未加密，无需解密。')))
         self.decrypt_action.setEnabled(encrypted and not signature_reason)
         self.decrypt_action.setToolTip(decrypt_hint)
-        self.editable_action.setText('制作影像副本' if unknown_signature else '制作可编辑副本')
+        self.editable_action.setText(tr('制作影像副本') if unknown_signature else tr('制作可编辑副本'))
         self.editable_action.setEnabled(bool(count) and not (raster_reason if unknown_signature
                                         else self.store.operation_reason(self.ws.pages, 'editable_copy')))
         if self._tools_ready:
-            self.editable_button.setText('制作影像副本' if unknown_signature else '制作可编辑副本')
+            self.editable_button.setText(tr('制作影像副本') if unknown_signature else tr('制作可编辑副本'))
             for button, action in ((self.compress_button, self.compress_action),
                                    (self.image_export_button, self.image_export_action),
                                    (self.encrypt_button, self.encrypt_action),
@@ -3152,55 +4109,100 @@ class MainWindow(QMainWindow):
             view.setAcceptDrops(not read_only)
         selected = bool(self.ws.target_indices())
         self.copy_pages_action.setEnabled(selected and not read_only and not copy_reason)
-        self.delete_action.setEnabled(selected and not read_only)
         for action in self.page_rotate_actions:
             action.setEnabled(selected and not read_only)
-        for button in self._selection_buttons:
-            button.setEnabled(selected and not read_only)
+        self._sync_page_actions(selected and not read_only)
+        self.undo_delete.setVisible(self.ws.undo_stack.undoText() == '删除页面')
         if self._tools_ready:
-            self.tool_selection.setText(read_only or self._selection_caption() or "选择页面后可旋转或删除")
+            self._sync_tool_selection()
             self._export_tools.setEnabled(bool(count))
             self.select_pages_button.setEnabled(bool(count) and len(self.ws.target_indices()) < count)
         self.extract_action.setEnabled(bool(count) and not read_only and not copy_reason)
         self.split_action.setEnabled(bool(count) and not read_only and not copy_reason)
-        can_split_page = len(self.ws.target_indices()) == 1 and not read_only and not copy_reason
+        can_split_page = selected and not read_only and not copy_reason
         self.split_page_action.setEnabled(can_split_page)
-        self.page_size_action.setEnabled(bool(count) and not self.store.operation_reason(self.ws.pages, 'content_edit'))
+        self.page_crop_action.setEnabled(can_edit_content)
+        self.page_size_action.setEnabled(can_edit_content)
         self.seam_stamp_action.setEnabled(self.page_size_action.isEnabled())
         self.deskew_action.setEnabled(self.page_size_action.isEnabled())
         self.whiten_action.setEnabled(self.page_size_action.isEnabled() and not copy_reason)
+        self.color_cleanup_action.setEnabled(bool(count) and not copy_reason and
+            (not self.store.operation_reason(self.ws.pages, 'annotate') or self.page_size_action.isEnabled()))
         if self._arrange_ready:
             self.arrange_size_button.setEnabled(self.page_size_action.isEnabled())
         if self._arrange_ready:
             self.arrange_split_button.setEnabled(can_split_page)
+            self.file_order_button.setVisible(bool(count) and any(
+                page.source_id != self.ws.pages[0].source_id for page in self.ws.pages))
+            self.file_order_button.setEnabled(not read_only)
 
         self.convert_action.setEnabled(bool(count) and not copy_reason)
         self.split_tool_button.setEnabled(bool(count) and not read_only and not copy_reason)
         self.convert_tool_button.setEnabled(bool(count) and not copy_reason)
         self._set_pages_visible(self.act_pages.isChecked())
         self._set_tools_visible(self.act_tools.isChecked())
-        self.navigation_bar.setVisible(bool(count) and not self._in_arrange())
+        if getattr(self, '_translation', None) is not None:
+            self._translation.set_panel_visible(self.act_translation.isChecked())
+        self.navigation_bar.setVisible(bool(count) and not self._in_arrange() and not self.immersive.borderless)
+        if not self.immersive.fullscreen and not self.immersive.borderless:
+            self.workbench_bar.setVisible(bool(count) or bool(self._opening_paths))
+        self._fit_workbench()
         self.reading_orb.sync()
         self.mode_buttons[1].setEnabled(bool(count) or self._in_arrange())
+        for action in self.reader_tool_actions.values():
+            action.setEnabled(bool(count))
+        self.toggle_mode_action.setEnabled(bool(count))
+        self.arrange_mode_action.setEnabled(bool(count))
         self.review_button.setEnabled(bool(count))
+        for key, action in getattr(self, '_shortcut_actions', {}).items():
+            if key.startswith(('review.', 'annotation.', 'tools.')):
+                action.setEnabled(bool(count) and not self._saving and not getattr(self, '_task_dialog', None))
+            elif key == 'pages.extract_selected':
+                action.setEnabled(self.extract_action.isEnabled())
+        if hasattr(self, 'outline_panel'):
+            self.outline_panel.sync_actions()
         self._update_export_controls()
-        name = os.path.basename(self.ws.path) if self.ws.path else ("未命名文档" if count or self.ws.dirty else
-            os.path.basename(self._opening_paths[0]) if self._opening_paths else "尚未打开文档")
+        name = os.path.basename(self.ws.path) if self.ws.path else (tr('未命名文档') if count or self.ws.dirty else
+            os.path.basename(self._opening_paths[0]) if self._opening_paths else tr('尚未打开文档'))
         self.document_name.setText(name)
-        self.document_name.setToolTip(self.ws.path or "保存时选择新文件位置")
-        state = "未保存 · 保存为新文件" if self.ws.dirty and not self.ws.path else (
-            "有未保存的修改" if self.ws.dirty else ("已保存" if self.ws.path else "本机处理"))
-        if read_only:
-            state = "只读"
+        self.document_name.setToolTip(self.ws.path or tr('保存时选择新文件位置'))
+        destination = ''
+        if save_reason:
+            state = tr('只读')
         elif self._opening_paths and not count:
-            state = "正在打开…"
-        self.save_state.setText(state)
+            state = tr('正在打开…')
+        elif ofd_copy:
+            state = tr('OFD 工作副本 · 原件保留')
+        elif count and self.ws.dirty:
+            from app.savesettings import default_save_mode
+            _, copy_only = self._save_constraints(self.ws)
+            target = self.ws.last_saved_path
+            if copy_only or not target and default_save_mode(self._window_settings) == 'copy':
+                state = tr('未保存 · 保存为新文件')
+            elif target:
+                destination = target
+                state = tr('保存到 {p0}', p0=os.path.basename(target))
+            else:
+                candidates = [self.ws.path] if self.ws.path else self._overwrite_candidates(self.ws)
+                if len(candidates) == 1:
+                    destination = candidates[0]
+                    state = tr('覆盖源文件') + ' · ' + os.path.basename(destination)
+                else:
+                    state = tr('请选择要覆盖的源文件') if candidates else tr('保存时选择新文件位置')
+            self.document_name.setToolTip(destination or state)
+        else:
+            state = tr('已保存') if self.ws.path else tr('本机处理')
+        self.save_state.setFullText(state)
+        self.save_state.setVisible(bool(count and (self.ws.dirty or save_reason or ofd_copy)))
         is_ofd = bool(self.ws.path and self.ws.path.lower().endswith('.ofd'))
-        if is_ofd:
-            self.save_state.setText('OFD 工作副本 · 原件保留')
-        self.save_action.setText('另存为 PDF' if is_ofd else '保存')
-        self.save_state.setToolTip('当前显示为转换后的 PDF，不提供 OFD 原件签名验证。' if ofd_copy
-                                  else read_only or self.ws.path or "文件仅在本机处理")
+        self.save_action.setText(tr('另存为 PDF') if is_ofd else tr('保存'))
+        self.save_state.setToolTip(tr('当前显示为转换后的 PDF，不提供 OFD 原件签名验证。') if ofd_copy
+                                  else save_reason or self.save_state.fullText() +
+                                  (('\n' + destination) if destination else ''))
+        if self.save_state.isHidden():
+            self.save_state.setToolTip('')
+        if self.immersive.borderless:
+            self.immersive.sync()
 
     def _sync_page_navigation(self):
         count = len(self.ws.pages)
@@ -3215,19 +4217,25 @@ class MainWindow(QMainWindow):
         self.page_number.blockSignals(False)
         self.page_number.setEnabled(bool(count))
         paired = first is not None and last != first
-        self.page_total.setText(f"–{last + 1} / {count} 页" if paired else f"/ {count} 页")
+        self.page_total.setText(tr('–{p0} / {p1} 页', p0=f'{last + 1}', p1=f'{count}') if paired else tr('/ {p0} 页', p0=f'{count}'))
         self.previous_page.setEnabled(first is not None and first > 0)
         self.next_page.setEnabled(last is not None and last < count - 1)
         self.first_page.setEnabled(first is not None and first > 0)
         self.last_page.setEnabled(last is not None and last < count - 1)
-        for button, label in ((self.previous_page, "上一"), (self.next_page, "下一")):
-            name = label + ("组页面" if self.preview_view.spread else "页")
+        for button, name in (
+            (self.previous_page, tr('上一组页面') if self.preview_view.spread else tr('上一页')),
+            (self.next_page, tr('下一组页面') if self.preview_view.spread else tr('下一页')),
+        ):
             button.setAccessibleName(name)
-            button.setToolTip(name + (" (Alt+Left)" if button is self.previous_page else " (Alt+Right)"))
-        self.page_number.setToolTip("输入任意页码，按 Enter 跳转到所在页面组" if self.preview_view.spread
-                                    else "输入页码，按 Enter 跳转")
+            key = 'reader.previous' if button is self.previous_page else 'reader.next'
+            binding = self.shortcut_manager.label(key)
+            button.setToolTip(f'{name} ({binding})' if binding else name)
+        self.page_number.setToolTip(tr('输入任意页码，按 Enter 跳转到所在页面组') if self.preview_view.spread
+                                    else tr('输入页码，按 Enter 跳转'))
         if hasattr(self, 'outline_panel'):
             self.outline_panel.sync_position()
+        if getattr(self, '_translation', None) is not None:
+            self._translation.sync_page()
 
     def go_to_page(self, number: int, *, reveal=True) -> None:
         if not 1 <= number <= len(self.ws.pages):
@@ -3243,6 +4251,8 @@ class MainWindow(QMainWindow):
             self._scroll_navigation = navigating
         if reveal:
             self.preview_view.jump_to_page(number - 1)
+        view = self.preview_view
+        self._scroll_y = view.mapToScene(view.viewport().rect()).boundingRect().top()
 
     def step_page(self, delta: int) -> None:
         current = self.ws.preview_index()
@@ -3272,53 +4282,34 @@ class MainWindow(QMainWindow):
         self.reading_orb.sync()
 
     def open_search(self) -> None:
+        if self.immersive.borderless:
+            self.immersive.borderless_action.setChecked(False)
         self.search_bar.open_search()
 
     def _update_export_controls(self) -> None:
         if not self._tools_ready:
             return
         count = len(self.ws.pages)
-        for kind, button, label in (
-            ("extract", self.extract_button, self.extract_feedback),
-            ("split", self.split_button, self.split_feedback),
-            ("convert", self.convert_button, self.convert_feedback),
-        ):
-            error = ""
-            summary = ""
+        copy_reason = self.store.operation_reason(self.ws.pages, 'copy')
+        split_reason = copy_reason or self.store.operation_reason(self.ws.pages, 'modify')
+        self.split_options.set_context(count, split_reason)
+        if hasattr(self, '_split_popup_options'):
+            self._split_popup_options.set_context(count, split_reason)
+        self.excel_options.validate(self.convert_button, self.ws, copy_reason)
+        error = split_reason if count else '请先打开 PDF'
+        if not error:
             try:
-                if not count:
-                    raise ValueError("请先打开 PDF")
-                reason = self.store.operation_reason(self.ws.pages, "copy")
-                if kind != "convert":
-                    reason = reason or self.store.operation_reason(self.ws.pages, "modify")
-                if reason:
-                    raise ValueError(reason)
-                if kind == "extract":
-                    self.ws.extract_indices(self.extract_range.text())
-                elif kind == "split":
-                    if self.split_range_mode.isChecked():
-                        outputs = len(parse_range_segments(self.split_range.text(), count))
-                    else:
-                        step = self.split_count.value() if self.split_every.isChecked() else 1
-                        outputs = (count + step - 1) // step
-                    summary = f"预计输出 {outputs} 个文件"
-                elif kind == "convert":
-                    if self.convert_range_mode.isChecked():
-                        parse_page_range(self.convert_range.text(), count)
-                    elif self.convert_selected.isChecked() and not self.ws.target_indices():
-                        raise ValueError("请先选择要转换的页面")
+                indices = self.ws.extract_indices(self.extract_range.text())
             except ValueError as exc:
                 error = str(exc)
-            button.setEnabled(not error)
-            button.setToolTip(error)
-            label.setText(error or summary)
-            label.setVisible(bool(error or summary))
+        self.extract_button.setEnabled(not error)
+        self.extract_button.setToolTip(error)
+        self.extract_feedback.setText(error or tr('已选 {p0} 页', p0=len(indices)) + ' · ' + tr('抽取.pdf'))
+        self.extract_feedback.setVisible(True)
 
-    def _act(self, text, slot, shortcut=None) -> QAction:
+    def _act(self, text, slot) -> QAction:
         text=text.removesuffix('…').removesuffix('...')
         action = QAction(text, self)
-        if shortcut is not None:
-            action.setShortcut(shortcut)
         action.triggered.connect(slot)
         return action
 
@@ -3332,19 +4323,20 @@ class MainWindow(QMainWindow):
         self.left_panel.setMinimumWidth(138)
         left_l = QVBoxLayout(self.left_panel)
         left_l.setContentsMargins(10, 10, 10, 10)
-        cap = QLabel("页面")
+        cap = QLabel(tr('页面'))
         cap.setObjectName("caption")
         self.left_view = self._list_view(False)
         self.sidebar_mode = QComboBox()
-        self.sidebar_mode.addItems(["页面缩略图", "大纲书签"])
-        self.sidebar_mode.setAccessibleName("侧栏视图")
+        self.sidebar_mode.addItems([tr('页面缩略图'), tr('大纲书签'), tr('附件')])
+        self.sidebar_mode.setAccessibleName(tr('侧栏视图'))
         left_l.addWidget(self.sidebar_mode)
         self.sidebar_stack = QStackedWidget()
         self.sidebar_stack.addWidget(self.left_view)
         left_l.addWidget(self.sidebar_stack)
-        self.sidebar_mode.currentIndexChanged.connect(self.show_outline)
+        self.sidebar_mode.currentIndexChanged.connect(self.show_sidebar)
         split.addWidget(self.left_panel)
         center = QFrame()
+        self.reader_frame = center
         center.setObjectName("card")
         c_l = QVBoxLayout(center)
         self._reader_layout = c_l
@@ -3357,13 +4349,13 @@ class MainWindow(QMainWindow):
         page_bar = QHBoxLayout(page_controls)
         page_bar.setContentsMargins(0, 0, 0, 0)
         page_bar.setSpacing(4)
-        self.first_page = self._icon_btn("skip-back", "第一页", lambda: self.go_to_page(1))
+        self.first_page = self._icon_btn("skip-back", tr('第一页'), lambda: self.go_to_page(1))
         page_bar.addWidget(self.first_page)
-        self.previous_page = self._icon_btn("chevron-left", "上一页", lambda: self.step_page(-1))
+        self.previous_page = self._icon_btn("chevron-left", tr('上一页'), lambda: self.step_page(-1))
         page_bar.addWidget(self.previous_page)
         self.page_number = QSpinBox()
-        self.page_number.setAccessibleName("跳转到页码")
-        self.page_number.setToolTip("输入页码，按 Enter 跳转")
+        self.page_number.setAccessibleName(tr('跳转到页码'))
+        self.page_number.setToolTip(tr('输入页码，按 Enter 跳转'))
         self.page_number.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
         self.page_number.setKeyboardTracking(False)
         self.page_number.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -3373,11 +4365,11 @@ class MainWindow(QMainWindow):
         set_theme_style(self.page_number, "padding: 1px 2px; min-height: 22px;")
         self.page_number.valueChanged.connect(self.go_to_page)
         page_bar.addWidget(self.page_number)
-        self.page_total = QLabel("/ 0 页")
+        self.page_total = QLabel(tr('/ 0 页'))
         page_bar.addWidget(self.page_total)
-        self.next_page = self._icon_btn("chevron-right", "下一页", lambda: self.step_page(1))
+        self.next_page = self._icon_btn("chevron-right", tr('下一页'), lambda: self.step_page(1))
         page_bar.addWidget(self.next_page)
-        self.last_page = self._icon_btn("skip-forward", "最后一页", lambda: self.go_to_page(len(self.ws.pages)))
+        self.last_page = self._icon_btn("skip-forward", tr('最后一页'), lambda: self.go_to_page(len(self.ws.pages)))
         page_bar.addWidget(self.last_page)
         page_bar.addStretch()
         self._reader_zoom_controls = QWidget()
@@ -3385,35 +4377,18 @@ class MainWindow(QMainWindow):
         zoom_bar.setContentsMargins(0, 0, 0, 0)
         zoom_bar.setSpacing(4)
         zoom_bar.addStretch()
-        zoom_out_button = self._icon_btn("zoom-out", "缩小", self.zoom_out, shortcut="Ctrl+-")
+        zoom_out_button = self._icon_btn("reader-zoom-out", tr('缩小'), self.zoom_out, source_size=ICON_PX)
         zoom_bar.addWidget(zoom_out_button)
         self.zoom_label = QLabel("100%")
         self.zoom_label.setObjectName("hint")
         self.zoom_label.setMinimumWidth(48)
         self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         zoom_bar.addWidget(self.zoom_label)
-        zoom_in_button = self._icon_btn("zoom-in", "放大", self.zoom_in, shortcut="Ctrl+=")
+        zoom_in_button = self._icon_btn("reader-zoom-in", tr('放大'), self.zoom_in, source_size=ICON_PX)
         zoom_bar.addWidget(zoom_in_button)
-        zoom_fit_button = self._icon_btn("fit-width", "适合宽度", self.zoom_fit, shortcut="Ctrl+0")
+        zoom_fit_button = self._icon_btn("reader-fit-width", tr('适合宽度'), self.zoom_fit, source_size=ICON_PX)
         zoom_bar.addWidget(zoom_fit_button)
-        self.preview_empty = QWidget()
-        welcome = QVBoxLayout(self.preview_empty)
-        welcome.addStretch()
-        title = QLabel("从一份 PDF 或 OFD 开始")
-        title.setObjectName("welcomeTitle")
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        welcome.addWidget(title)
-        hint = QLabel("阅读、整理页面、提取和打印\n文件在本机处理，无需上传")
-        hint.setObjectName("hint")
-        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        welcome.addWidget(hint)
-        self.welcome_open = self._btn("打开 PDF / OFD / 图片", self.open_files, primary=True, icon="folder-open")
-        welcome.addWidget(self.welcome_open, 0, Qt.AlignmentFlag.AlignHCenter)
-        drop_hint = QLabel("也可以把文件拖到这里 · Ctrl+O")
-        drop_hint.setObjectName("hint")
-        drop_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        welcome.addWidget(drop_hint)
-        welcome.addStretch()
+        self.preview_empty = None
         self.preview_view = PreviewView()
         self.preview_view.zoom_steps.connect(self._on_zoom_steps)
         self.preview_view.page_step.connect(self.step_page)
@@ -3421,9 +4396,8 @@ class MainWindow(QMainWindow):
         self.preview_view.view_changed.connect(self._reading_view_changed)
         self.preview_view.viewport().installEventFilter(self)
         self.preview_stack = QStackedWidget()
-        self.preview_stack.addWidget(self.preview_empty)
         self.preview_stack.addWidget(self.preview_view)
-        self.preview_loading = QLabel("正在打开 PDF…")
+        self.preview_loading = QLabel(tr('正在打开 PDF…'))
         self.preview_loading.setObjectName("hint")
         self.preview_loading.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_loading.setTextFormat(Qt.TextFormat.PlainText)
@@ -3445,33 +4419,33 @@ class MainWindow(QMainWindow):
         navigation.setContentsMargins(0, 0, 0, 0)
         navigation.setSpacing(8)
         navigation.addWidget(page_controls)
+        self.reader_tool_group = QActionGroup(self)
+        self.reader_tool_actions = {}
+        for mode, label, icon in (('select', tr('选择文字'), 'mouse-pointer'), ('hand', tr('手形拖动'), 'hand')):
+            action = QAction(toolbar_icon(icon, '#526B63', 16), label, self)
+            action.setCheckable(True)
+            action.setChecked(self._reading_tool == mode)
+            action.triggered.connect(lambda checked=False, value=mode: self.set_reading_tool(value))
+            self.reader_tool_group.addAction(action)
+            self.reader_tool_actions[mode] = action
         navigation.addWidget(self._reader_zoom_controls)
         self.navigation_bar.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.reading_settings_menu = layout_menu = QMenu('阅读设置', self)
-        layout_menu.setObjectName('readingSettingsMenu')
-        layout_menu.setAccessibleName('阅读设置')
+        self.reading_layout_menu = layout_menu = CommandMenu(tr('阅读布局与适配'), self)
+        layout_menu.setAccessibleName(layout_menu.title())
         layout_menu.setToolTipsVisible(True)
-        set_theme_style(layout_menu, '''
-            QMenu#readingSettingsMenu {
-                background: #FFFFFF; color: #29483B; border: 1px solid #D5E5DD;
-                border-radius: 9px; padding: 6px; font-size: 13px;
-            }
-            QMenu#readingSettingsMenu::item { padding: 7px 18px 7px 10px; margin: 1px 3px; border-radius: 5px; }
-            QMenu#readingSettingsMenu::item:selected { background: #EDF6F1; }
-            QMenu#readingSettingsMenu::item:checked { background: #E3F1E9; color: #0F6557; font-weight: 600; }
-            QMenu#readingSettingsMenu::separator { background: #E0EAE5; height: 1px; margin: 5px 7px; }
-        ''')
-        self.reading_fallback_notice = QAction('阅读区较窄，当前暂用单页', layout_menu)
+        self.reading_fallback_notice = QAction(tr('阅读区较窄，当前暂用单页'), layout_menu)
         self.reading_fallback_notice.setEnabled(False)
         self.reading_fallback_notice.setVisible(False)
         layout_menu.addAction(self.reading_fallback_notice)
-        layout_menu.addSection('页面布局')
+        layout_menu.addSection(tr('交互方式'))
+        layout_menu.addActions(list(self.reader_tool_actions.values()))
+        layout_menu.addSection(tr('页面布局'))
         self.reading_layout_group = QActionGroup(self)
         self.reading_layout_actions = {}
-        for mode, label, icon, key in (('single', '单页连续', 'page-single', 'Ctrl+1'),
-                                       ('spread', '双页对开', 'page-spread', 'Ctrl+2'),
-                                       ('four', '四页预览（2×2）', 'layout-grid', 'Ctrl+4')):
-            action = self._act(label, lambda checked=False, m=mode: self._set_reading_layout(m), QKeySequence(key))
+        for mode, label, icon in (('single', tr('单页连续'), 'page-single'),
+                                  ('spread', tr('双页对开'), 'page-spread'),
+                                  ('four', tr('四页预览（2×2）'), 'layout-grid')):
+            action = self._act(label, lambda checked=False, m=mode: self._set_reading_layout(m))
             action.setIcon(toolbar_icon(icon, '#526B63', 18))
             action.setCheckable(True)
             action.setChecked(mode == self._reading_layout)
@@ -3479,22 +4453,39 @@ class MainWindow(QMainWindow):
             self.reading_layout_actions[mode] = action
             self.addAction(action)
             layout_menu.addAction(action)
-        layout_menu.addSection('页面适配')
+        self.zoom_section = layout_menu.addSection(tr('页面适配与缩放'))
         self.reading_zoom_group = QActionGroup(self)
         self.reading_zoom_actions = {}
-        for mode, label, icon in (('page', '适合页面', 'page-single'),
-                                   ('width', '适合宽度', 'fit-width'),
-                                   ('custom', '手动缩放', 'zoom-in')):
-            action = self._act(label, lambda checked=False, m=mode: self._set_zoom_mode(m))
+        for mode, label, icon in (('page', tr('适合页面'), 'page-single'),
+                                   ('width', tr('适合宽度'), 'reader-fit-width'),
+                                   ('custom', tr('手动缩放'), 'zoom-in')):
+            action = self._act(label, lambda checked=False, m=mode: self._set_zoom_mode(m, animate=True))
             action.setIcon(toolbar_icon(icon, '#526B63', 18))
             action.setCheckable(True)
             action.setChecked(mode == self._zoom_mode)
-            action.setToolTip('使用顶部加减或 Ctrl+滚轮调整' if mode == 'custom' else label)
+            action.setToolTip(tr('使用顶部加减或 Ctrl+滚轮调整') if mode == 'custom' else label)
             self.reading_zoom_group.addAction(action)
             self.reading_zoom_actions[mode] = action
             layout_menu.addAction(action)
+        orb_menu = CommandMenu(tr('阅读设置'), self)
+        orb_menu.setAccessibleName(orb_menu.title())
+        orb_menu.setToolTipsVisible(True)
+        orb_menu.addActions(layout_menu.actions())
+        layout_menu.addAction(self._act(tr('放大'), self.zoom_in))
+        layout_menu.addAction(self._act(tr('缩小'), self.zoom_out))
+        self.default_reading_view_action = self._act(tr('将当前视图设为默认'), self.save_default_reading_view)
+        self.default_reading_view_action.setToolTip(tr('保存当前页面布局和适配方式，新打开的文档使用此设置'))
+        for menu in (layout_menu, orb_menu):
+            menu.addSeparator()
+            menu.addAction(self.default_reading_view_action)
+        self.reading_colors_action = self._act(tr('阅读配色'), self.configure_reading_colors)
+        self.restore_reading_colors_action = self._act(tr('恢复文档原色'), self.restore_reading_colors)
+        self.restore_reading_colors_action.setEnabled(self._reading_colors.enabled)
+        orb_menu.addSeparator()
+        orb_menu.addActions([self.reading_colors_action, self.restore_reading_colors_action])
+        self.preview_view.set_reading_colors(self._reading_colors)
         from app.readingsettings import ReadingSettingsOrb
-        self.reading_orb = ReadingSettingsOrb(self, layout_menu)
+        self.reading_orb = ReadingSettingsOrb(self, orb_menu)
         self.page_number.setFixedHeight(28)
         for button in self.navigation_bar.findChildren(QToolButton):
             button.setFixedSize(28, 28)
@@ -3518,7 +4509,7 @@ class MainWindow(QMainWindow):
         self.tools_panel.setMaximumWidth(320)
         QVBoxLayout(self.tools_panel).setContentsMargins(0, 0, 0, 0)
         split.addWidget(self.tools_panel)
-        split.setStretchFactor(0, 1)
+        split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 4)
         split.setStretchFactor(2, 0)
         split.setSizes([170, 760, 280])
@@ -3535,40 +4526,60 @@ class MainWindow(QMainWindow):
         bar = QHBoxLayout()
         bar.setSpacing(4)
         for icon, label, slot in (
-            ("rotate-ccw", "左转", lambda: self.rotate(-90)),
-            ("rotate-cw", "右转", lambda: self.rotate(90)),
-            ("trash", "删除页面", self.delete_pages),
+            ("page-rotate-left", tr('左转'), lambda: self.rotate(-90)),
+            ("page-rotate-right", tr('右转'), lambda: self.rotate(90)),
+            ("delete-page", tr('删除页面'), self.delete_pages),
         ):
-            button = self._btn(label, slot, icon=icon, danger=icon == "trash")
+            button = self._btn(label, slot, icon=icon, danger=icon == "delete-page")
             self._selection_buttons.append(button)
+            if icon == "delete-page":
+                self._delete_buttons.append(button)
+                self.arrange_delete = button
             bar.addWidget(button)
-        self.insert_button = self._btn("插入页面…", self.insert_files, icon="folder-plus")
-        self.insert_button.setToolTip("插入 PDF 页面（已选页面后或末尾）")
+        self.insert_button = self._btn(tr('插入页面…'), self.insert_files, icon="insert-page")
+        self.insert_button.setToolTip(tr('插入 PDF 页面（已选页面后或末尾）'))
         bar.addWidget(self.insert_button)
-        self.arrange_split_button = self._btn("分割单页…", self.split_selected_page, icon="split")
-        self.arrange_split_button.setToolTip("将选中页沿分割线切成 2 或 3 页，可撤销")
+        self.arrange_split_button = self._btn(tr('分割页面…'), self.split_selected_page, icon="split")
+        self.arrange_split_button.setToolTip(tr('按分割线或网格切分所选页面，可逐页调整'))
         bar.addWidget(self.arrange_split_button)
+        self.arrange_crop_button = QToolButton()
+        self.arrange_crop_button.setDefaultAction(self.page_crop_action)
+        self.arrange_crop_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        bar.addWidget(self.arrange_crop_button)
         self.arrange_size_button = QToolButton()
         self.arrange_size_button.setDefaultAction(self.page_size_action)
-        self.arrange_size_button.setText('页面大小')
+        self.arrange_size_button.setText(tr('页面大小'))
+        self.arrange_size_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.arrange_size_button.setToolTip(self.page_size_action.text())
         bar.addWidget(self.arrange_size_button)
-        bar.addWidget(self._btn("全选", self.select_all_pages, icon="select-all"))
-        selected_export = self._btn("提取所选页…", self.extract_selected, icon="scissors")
+        bar.addWidget(self._btn(tr('全选'), self.select_all_pages, icon="select-all"))
+        selected_export = self._btn(tr('提取所选页…'), self.extract_selected, icon="extract-pages")
         self._selection_buttons.append(selected_export)
         bar.addWidget(selected_export)
-        self.arrange_sel = QLabel("")
+        self._arrange_commands = [bar.itemAt(i).widget() for i in range(bar.count())]
+        self.arrange_more = QToolButton()
+        self.arrange_more.setIcon(toolbar_icon('more-horizontal'))
+        set_theme_style(self.arrange_more, 'QToolButton::menu-indicator { image: none; }')
+        self.arrange_more.setAccessibleName(tr('更多操作'))
+        self.arrange_more.setToolTip(tr('更多操作'))
+        self.arrange_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.arrange_more.setFixedSize(36, 32)
+        self.arrange_more.setMenu(QMenu(self.arrange_more))
+        self.arrange_more.menu().aboutToShow.connect(self._populate_arrange_menu)
+        bar.addWidget(self.arrange_more)
+        self.arrange_sel = ElidedTitleLabel()
         self.arrange_sel.setObjectName("hint")
-        bar.addWidget(self.arrange_sel)
         bar.addStretch()
-        bar.addWidget(self._icon_btn("zoom-out", "缩小", self.arrange_zoom_out, shortcut="Ctrl+-"))
+        bar.addWidget(self._icon_btn("zoom-out", tr('缩小'), self.arrange_zoom_out))
         self.arrange_zoom_label.setObjectName("hint")
         self.arrange_zoom_label.setMinimumWidth(48)
         self.arrange_zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         bar.addWidget(self.arrange_zoom_label)
         self.arrange_zoom_label.show()
-        bar.addWidget(self._icon_btn("zoom-in", "放大", self.arrange_zoom_in, shortcut="Ctrl+="))
-        bar.addWidget(self._icon_btn("fit-width", "适合窗口", self.arrange_zoom_fit, shortcut="Ctrl+0"))
-        hint = QLabel("拖动排序，双击阅读。按住 Alt 悬停可放大，或右键选择放大预览。Ctrl 加选，Shift 连选；Ctrl + 滚轮缩放。")
+        bar.addWidget(self._icon_btn("zoom-in", tr('放大'), self.arrange_zoom_in))
+        bar.addWidget(self._icon_btn("fit-width", tr('适合窗口'), self.arrange_zoom_fit))
+        self._arrange_zoom_controls = [bar.itemAt(i).widget() for i in range(bar.count() - 4, bar.count())]
+        hint = QLabel(tr('拖动排序，双击阅读。按住 Alt 悬停可放大，或右键选择放大预览。Ctrl 加选，Shift 连选；Ctrl + 滚轮缩放。'))
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         card = QFrame()
@@ -3581,9 +4592,39 @@ class MainWindow(QMainWindow):
         c_l.addWidget(self.arrange_view)
         self.arrange_view.show()
         lay.addLayout(bar)
-        lay.addWidget(hint)
+        status = QHBoxLayout()
+        self.file_order_button = self._btn(tr('按文件排序'), self.order_by_file, icon='layout-grid')
+        status.addWidget(self.file_order_button)
+        status.addWidget(self.arrange_sel, 1)
+        status.addWidget(hint, 3)
+        lay.addLayout(status)
         lay.addWidget(card, 1)
         return wrap
+
+    def _fit_arrange_commands(self):
+        remaining = self.width() - 30 - sum(
+            max(w.minimumWidth(), w.sizeHint().width()) + 4 for w in self._arrange_zoom_controls)
+        commands = self._arrange_commands
+        widths = {b: b.sizeHint().width() + 4 for b in commands}
+        overflow = remaining < sum(widths.values())
+        self.arrange_more.setVisible(overflow)
+        if overflow:
+            remaining -= self.arrange_more.width() + 4
+        # Keep the deletion count visible even with large fonts or long translations.
+        for button in sorted(commands, key=lambda b: b is not self.arrange_delete):
+            fits = widths[button] <= remaining
+            button.setVisible(fits)
+            if fits:
+                remaining -= widths[button]
+
+    def _populate_arrange_menu(self):
+        menu = self.arrange_more.menu()
+        menu.clear()
+        for button in self._arrange_commands:
+            if button.isHidden():
+                action = menu.addAction(button.icon(), button.text())
+                action.setEnabled(button.isEnabled())
+                action.triggered.connect(button.click)
 
     def read_arranged_page(self, index: QModelIndex) -> None:
         if not index.isValid() or not 0 <= index.row() < len(self.ws.pages):
@@ -3594,8 +4635,16 @@ class MainWindow(QMainWindow):
         self.preview_view.jump_to_page(index.row())
         self.preview_view.setFocus()
 
+    def open_pdf_compare(self):
+        from app.pdfcontentcompareui import PdfContentCompareDialog
+        dialog = PdfContentCompareDialog(self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
     def _tools(self) -> QWidget:
-        from app.pagetoolsui import ClearComboBox, ClearSpinBox
+        from app.exportdialogs import ExcelExportOptions
 
         box = QFrame()
         box.setObjectName("exportSidebar")
@@ -3604,30 +4653,32 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(box)
         lay.setContentsMargins(12, 12, 12, 12)
         lay.setSpacing(8)
-        self.tool_selection = self._caption("选择页面后可旋转或删除")
+        self.tool_selection = self._caption(tr('选择页面后可旋转或删除'))
         self.tool_selection.setWordWrap(True)
         selection = QHBoxLayout()
         selection.addWidget(self.tool_selection, 1)
-        self.select_pages_button = self._btn("全选", self.select_all_pages)
+        self.select_pages_button = self._btn(tr('全选'), self.select_all_pages)
         self.select_pages_button.setObjectName("selectPages")
         selection.addWidget(self.select_pages_button)
         lay.addLayout(selection)
         page = QHBoxLayout()
         page.setSpacing(8)
         for icon, label, slot in (
-            ("rotate-ccw", "左转", lambda: self.rotate(-90)),
-            ("rotate-cw", "右转", lambda: self.rotate(90)),
-            ("trash", "删除", self.delete_pages),
+            ("page-rotate-left", tr('左转'), lambda: self.rotate(-90)),
+            ("page-rotate-right", tr('右转'), lambda: self.rotate(90)),
+            ("delete-page", tr('删除'), self.delete_pages),
         ):
-            button = self._btn(label, slot, icon=icon, danger=icon == "trash")
+            button = self._btn(label, slot, icon=icon, danger=icon == "delete-page")
             button.setProperty("pageAction", True)
             self._selection_buttons.append(button)
+            if icon == "delete-page":
+                self._delete_buttons.append(button)
             page.addWidget(button)
         lay.addLayout(page)
         lay.addWidget(self._sep())
-        lay.addWidget(self._caption("快捷工具"))
+        lay.addWidget(self._caption(tr('快捷工具')))
         self._export_tools = _ExportTools()
-        self._export_tools.setAccessibleName("快捷工具面板")
+        self._export_tools.setAccessibleName(tr('快捷工具面板'))
         lay.addWidget(self._export_tools, 1)
 
         def section(title):
@@ -3640,149 +4691,84 @@ class MainWindow(QMainWindow):
             self._export_tools.addItem(content, title)
             return inner
 
-        extract = section("提取页面")
-        hint = QLabel("留空使用所选页面，或输入页码范围。")
+        extract = section(tr('提取页面'))
+        hint = QLabel(tr('留空使用所选页面，或输入页码范围。'))
         hint.setWordWrap(True)
         hint.setObjectName("hint")
         extract.addWidget(hint)
         self.extract_range = QLineEdit()
-        self.extract_range.setPlaceholderText("例如 1-3,5")
-        self.extract_range.setAccessibleName("提取页码范围")
+        self.extract_range.setPlaceholderText(tr('例如 1-3,5'))
+        self.extract_range.setAccessibleName(tr('提取页码范围'))
         hint.setBuddy(self.extract_range)
         extract.addWidget(self.extract_range)
         self.extract_feedback = QLabel("")
         self.extract_feedback.setObjectName("exportFeedback")
         self.extract_feedback.setWordWrap(True)
         extract.addWidget(self.extract_feedback)
-        self.extract_button = self._btn("提取到新 PDF…", self.extract, primary=True)
+        self.extract_button = self._btn(tr('提取到新 PDF…'), self.extract, primary=True)
         extract.addWidget(self.extract_button)
-        split = section("拆分文件")
-        split.setSpacing(8)
-        self.split_each = QRadioButton("每页一个文件")
-        self.split_every = QRadioButton("每几页一个文件")
-        self.split_count = ClearSpinBox()
-        self.split_count.setRange(1, 1_000_000)
-        self.split_count.setValue(5)
-        self.split_count.setSuffix(" 页")
-        self.split_count.setAccessibleName("每个拆分文件的页数")
-        self.split_count.setFixedWidth(88)
-        self.split_count.setFixedHeight(36)
-        self.split_count.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.split_count.hide()
-        self.split_every.toggled.connect(self.split_count.setVisible)
-        self.split_count.valueChanged.connect(self._update_export_controls)
-        self.split_range_mode = QRadioButton("按页码范围")
-        self.split_mode_group = QButtonGroup(self)
-        self.split_mode_group.addButton(self.split_each)
-        self.split_mode_group.addButton(self.split_every)
-        self.split_mode_group.addButton(self.split_range_mode)
-        self.split_each.setChecked(True)
-        split.addWidget(self.split_each)
-        interval = QHBoxLayout()
-        interval.setContentsMargins(0, 0, 0, 0)
-        interval.setSpacing(8)
-        interval.addWidget(self.split_every, 1)
-        interval.addWidget(self.split_count)
-        split.addLayout(interval)
-        split.addWidget(self.split_range_mode)
-        self.split_range = QLineEdit()
-        self.split_range.setPlaceholderText("如 1-3,5,7-9，每段一个文件")
-        self.split_range.setAccessibleName("拆分页码范围")
-        self.split_range.setVisible(False)
-        self.split_range_mode.toggled.connect(self.split_range.setVisible)
-        split.addWidget(self.split_range)
-        split.addSpacing(4)
-        self.split_feedback = QLabel("")
-        self.split_feedback.setObjectName("exportFeedback")
-        self.split_feedback.setWordWrap(True)
-        split.addWidget(self.split_feedback)
-        self.split_button = self._btn("拆分到文件夹…", self.split, primary=True)
-        split.addWidget(self.split_button)
-        convert = section("PDF 转 Excel")
-        content_label = QLabel("导出内容")
-        self.convert_content = ClearComboBox()
-        self.convert_content.addItem("全部内容（按页导出）", True)
-        self.convert_content.addItem("仅表格", False)
-        self.convert_content.setAccessibleName("Excel 导出内容")
-        content_label.setBuddy(self.convert_content)
-        convert.addWidget(content_label)
-        convert.addWidget(self.convert_content)
-        self.convert_all = QRadioButton("全部页面")
-        self.convert_selected = QRadioButton("所选页面")
-        self.convert_range_mode = QRadioButton("按页码范围")
-        self.convert_mode_group = QButtonGroup(self)
-        for radio in (self.convert_all, self.convert_selected, self.convert_range_mode):
-            self.convert_mode_group.addButton(radio)
-        self.convert_all.setChecked(True)
-        convert.addWidget(self.convert_all)
-        convert.addWidget(self.convert_selected)
-        convert.addWidget(self.convert_range_mode)
-        self.convert_range = QLineEdit()
-        self.convert_range.setPlaceholderText("如 1-3,5；默认全部")
-        self.convert_range.setAccessibleName("转换页码范围")
-        self.convert_range.setVisible(False)
-        self.convert_range_mode.toggled.connect(self.convert_range.setVisible)
-        convert.addWidget(self.convert_range)
-        hint = QLabel("全部内容按页保留文字、表格和图片。扫描文字需先完成 OCR；金额与行列请核对原件。")
-        hint.setWordWrap(True)
-        hint.setObjectName("hint")
-        convert.addWidget(hint)
-        self.convert_feedback = QLabel("")
-        self.convert_feedback.setObjectName("exportFeedback")
-        self.convert_feedback.setWordWrap(True)
-        convert.addWidget(self.convert_feedback)
-        self.convert_button = self._btn("转换为 Excel…", self.convert_to_excel, primary=True)
+        split = section(tr('拆分文件'))
+        from app.filesplitui import SplitOptions
+        self.split_options = SplitOptions(self._btn(tr('拆分到文件夹…'), self.split, primary=True))
+        split.addWidget(self.split_options)
+        for name in ('each', 'every', 'count', 'range_mode', 'mode_group', 'range', 'feedback', 'button'):
+            setattr(self, 'split_' + name, getattr(self.split_options, name))
+        self.word_tool_button = self._export_tools.addShortcut(tr('PDF 转 Word'), self.pdf_word_action)
+        convert = section(tr('PDF 转 Excel'))
+        self.excel_options = ExcelExportOptions()
+        convert.addWidget(self.excel_options)
+        for name in ('content', 'all', 'selected', 'range_mode', 'range', 'feedback'):
+            setattr(self, 'convert_' + name, getattr(self.excel_options, name))
+        self.convert_button = self._btn(tr('转换为 Excel…'), self.convert_to_excel, primary=True)
         convert.addWidget(self.convert_button)
-        compress = section("压缩 PDF")
-        hint = QLabel("无损、高质量、均衡或自定义压缩；查看大小与页面预览后另存。")
+        compress = section(tr('压缩 PDF'))
+        hint = QLabel(tr('选择画质或设置 MB 上限，自动预览后另存副本。'))
         hint.setWordWrap(True)
         hint.setObjectName("hint")
         compress.addWidget(hint)
-        self.compress_button = self._btn("压缩并预览…", self.compress_pdf, primary=True)
+        self.compress_button = self._btn(tr('压缩并预览…'), self.compress_pdf, primary=True)
         compress.addWidget(self.compress_button)
-        images = section("图片转 PDF")
-        hint = QLabel("按列表顺序生成页面，多帧 TIFF 按帧展开。")
+        images = section(tr('图片转 PDF'))
+        hint = QLabel(tr('按列表顺序生成页面，多帧 TIFF 按帧展开。'))
         hint.setWordWrap(True)
         hint.setObjectName("hint")
         images.addWidget(hint)
-        images.addWidget(self._btn("选择与排列图片…", self.images_to_pdf, primary=True))
-        export_images = section("PDF 转图片")
-        hint = QLabel("当前页、所选页或页码范围；PNG / JPEG，150 / 300 DPI。")
+        images.addWidget(self._btn(tr('选择与排列图片…'), self.images_to_pdf, primary=True))
+        export_images = section(tr('PDF 转图片'))
+        hint = QLabel(tr('当前页、所选页或页码范围；PNG / JPEG，150 / 300 DPI。'))
         hint.setWordWrap(True)
         hint.setObjectName("hint")
         export_images.addWidget(hint)
-        self.image_export_button = self._btn("选择范围并导出…", self.pdf_to_images, primary=True)
+        self.image_export_button = self._btn(tr('选择范围并导出…'), self.pdf_to_images, primary=True)
         export_images.addWidget(self.image_export_button)
-        security = section("安全与副本")
-        self.encrypt_button = self._btn("加密另存…", self.encrypt_copy)
-        self.decrypt_button = self._btn("解密另存…", self.decrypt_copy)
-        self.editable_button = self._btn("制作可编辑副本…", self.editable_copy)
+        security = section(tr('安全与副本'))
+        self.encrypt_button = self._btn(tr('加密另存…'), self.encrypt_copy)
+        self.decrypt_button = self._btn(tr('解密另存…'), self.decrypt_copy)
+        self.editable_button = self._btn(tr('制作可编辑副本…'), self.editable_copy)
         security.addWidget(self.encrypt_button)
         security.addWidget(self.decrypt_button)
         security.addWidget(self.editable_button)
-        hint = QLabel("解密后另存为无需密码的副本，原加密文件保留；解除权限限制需要管理密码。")
+        hint = QLabel(tr('解密后另存为无需密码的副本，原加密文件保留；解除权限限制需要管理密码。'))
         hint.setWordWrap(True)
         hint.setObjectName("hint")
         security.addWidget(hint)
-        hint = QLabel("签名原件只读。可编辑副本保留签名外观，原数字签名效力不会保留。")
+        hint = QLabel(tr('签名原件只读。可编辑副本保留签名外观，原数字签名效力不会保留。'))
         hint.setWordWrap(True)
         hint.setObjectName("hint")
         security.addWidget(hint)
-        for field in (self.extract_range, self.split_range, self.convert_range):
-            field.textChanged.connect(self._update_export_controls)
-        for radio in (self.split_each, self.split_every, self.split_range_mode, self.convert_all, self.convert_selected, self.convert_range_mode):
-            radio.toggled.connect(self._update_export_controls)
+        self.extract_range.textChanged.connect(self._update_export_controls)
+        self.excel_options.changed.connect(self._update_export_controls)
         return box
 
     def extract_selected(self) -> None:
+        self._extract_pages("")
+
+    def extract_and_delete_selected(self) -> None:
+        self._extract_pages("", delete_after=True)
+
+    def extract(self) -> None:
         self._ensure_tools()
-        # 编排视图的快捷操作始终使用当前选择，不受另一视图输入过的范围影响。
-        previous = self.extract_range.text()
-        self.extract_range.clear()
-        try:
-            self.extract()
-        finally:
-            self.extract_range.setText(previous)
+        self._extract_pages(self.extract_range.text())
 
     def _list_view(self, arrange: bool) -> QListView:
         view = PageListView(arrange)
@@ -3815,15 +4801,16 @@ class MainWindow(QMainWindow):
         slot,
         primary: bool = False,
         danger: bool = False,
-        shortcut: str = "",
+        *,
+        source_size: int = 20,
     ) -> QToolButton:
-        tip = f"{label} ({shortcut})" if shortcut else label
+        tip = label
         btn = QToolButton()
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         btn.setFixedSize(ICON_BTN, ICON_BTN)
         btn.setIconSize(QSize(ICON_PX, ICON_PX))
-        btn.setIcon(toolbar_icon(icon, self._icon_color(primary, danger)))
+        btn.setIcon(toolbar_icon(icon, self._icon_color(primary, danger), source_size))
         btn.setToolTip(tip)
         btn.setStatusTip(tip)
         btn.setAccessibleName(label)
@@ -3833,6 +4820,8 @@ class MainWindow(QMainWindow):
         if danger:
             btn.setProperty("danger", True)
         btn.clicked.connect(slot)
+        from app.shortcuts import link_main_button_hint
+        link_main_button_hint(self, btn, label)
         return btn
 
     def _btn(
@@ -3856,6 +4845,8 @@ class MainWindow(QMainWindow):
             btn.setIcon(toolbar_icon(icon, self._icon_color(primary, danger)))
             btn.setIconSize(QSize(18, 18))
         btn.clicked.connect(slot)
+        from app.shortcuts import link_main_button_hint
+        link_main_button_hint(self, btn, text)
         return btn
 
     def _action_btn(self, action: QAction) -> QToolButton:
@@ -3876,18 +4867,23 @@ class MainWindow(QMainWindow):
         return line
 
     def _shortcuts(self) -> None:
-        # Ctrl+Shift+S 已由菜单「另存为」的 StandardKey.SaveAs 提供，再挂一条会互相打架。
-        for view in (self.left_view, self.arrange_view):
-            shortcut = QShortcut(QKeySequence.StandardKey.Delete, view, self.delete_pages)
-            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        QShortcut(QKeySequence("Alt+Left"), self, lambda: self.step_page(-1))
-        QShortcut(QKeySequence("Alt+Right"), self, lambda: self.step_page(1))
-        QShortcut(QKeySequence("Ctrl+L"), self, self.focus_page_number)
-        QShortcut(QKeySequence("Ctrl+="), self, self.zoom_in)
-        QShortcut(QKeySequence("F3"), self, lambda: self.search_bar.step(1))
-        QShortcut(QKeySequence("Shift+F3"), self, lambda: self.search_bar.step(-1))
-        QShortcut(QKeySequence("Ctrl+Tab"), self, lambda: self.step_tab(1))
-        QShortcut(QKeySequence("Ctrl+Shift+Tab"), self, lambda: self.step_tab(-1))
+        from app.shortcuts import install_main_shortcuts
+        install_main_shortcuts(self)
+
+    def _sync_shortcut_hints(self):
+        mode_keys = self.shortcut_manager.label('reader.mode', all_keys=True)
+        fit_keys = self.shortcut_manager.label('view.fit', all_keys=True)
+        self.mode_section.setText(tr('工作模式 · {key} 切换', key=mode_keys) if mode_keys else tr('工作模式'))
+        self.zoom_section.setText(tr('页面适配与缩放 · {key} 适配当前视图', key=fit_keys)
+                                  if fit_keys else tr('页面适配与缩放'))
+        self.reader_interaction.reset()
+        self._sync_page_navigation()
+        self.reading_orb.sync()
+        self.text_selection.sync_shortcut_hint()
+        self.search_bar.sync_shortcut_hints()
+        self.immersive.sync_shortcut_hints()
+        self.tab_bar.new_tab_button.setToolTip(self.shortcut_manager.hint('file.open', tr('打开新 PDF 标签页')))
+        self._sync_controls()
 
     def focus_page_number(self) -> None:
         if self.ws.pages:
@@ -3910,8 +4906,10 @@ class MainWindow(QMainWindow):
             self._update_preview(lightweight=True)
             if hasattr(self, "outline_panel") and self.sidebar_mode.currentIndex() == 1:
                 self.outline_panel.refresh()
+            if hasattr(self, 'attachments_panel') and self.sidebar_mode.currentIndex() == 2:
+                self.attachments_panel.refresh()
             name = os.path.basename(self.ws.path) if self.ws.path else (
-                os.path.basename(self._opening_paths[0]) if self._opening_paths and not self.ws.pages else "未命名")
+                os.path.basename(self._opening_paths[0]) if self._opening_paths and not self.ws.pages else tr('未命名'))
             star = " *" if self.ws.dirty else ""
             self.setWindowTitle(f"{name}{star}")
             self.statusBar().showMessage(self._status_line())
@@ -3921,32 +4919,54 @@ class MainWindow(QMainWindow):
 
     def _status_line(self) -> str:
         if self._opening_paths and not self.ws.pages:
-            return f"正在打开 · {os.path.basename(self._opening_paths[0])}"
+            return tr('正在打开 · {p0}', p0=f'{os.path.basename(self._opening_paths[0])}')
         n = len(self.ws.pages)
         sel = len(self.ws.target_indices())
-        parts = [f"{n} 页"]
+        if not n and not self.ws.dirty:
+            return ''
+        parts = [tr('{p0} 页', p0=f'{n}')]
         if sel:
-            parts.append(f"已选 {sel} 页")
+            parts.append(tr('已选 {p0} 页', p0=f'{sel}'))
+        if self._in_arrange() and n > 1 and sel == n:
+            parts.append(tr('至少保留 1 页才能保存。'))
         if self.ws.dirty:
-            parts.append("未保存")
+            parts.append(tr('未保存'))
         if self.ws.last_error:
             parts.append(self.ws.last_error)
-        reason = self.store.operation_reason(self.ws.pages, "modify")
-        if reason:
-            parts.append(reason)
         return " · ".join(parts)
 
-    def _selection_caption(self) -> str:
+    def _sync_tool_selection(self):
+        self.tool_selection.setText(self._controls_read_only_reason or self._selection_caption()
+                                    or tr('选择页面后可旋转或删除'))
+
+    def _selection_caption(self, *, show_pages=False) -> str:
         n = len(self.ws.pages)
-        sel = len(self.ws.target_indices())
+        indices = self.ws.target_indices()
+        sel = len(indices)
         if n == 0 or sel == 0:
             return ""
         if sel == n:
-            return f"已选全部 {n} 页"
+            return tr('已选全部 {p0} 页', p0=f'{n}')
         if sel == 1:
-            row = next(iter(self.ws.target_indices()))
-            return f"已选第 {row + 1} 页"
-        return f"已选 {sel} 页"
+            row = indices[0]
+            return tr('已选第 {p0} 页', p0=f'{row + 1}')
+        return tr('已选 {p0} 页', p0=sel) + (' · ' + page_intervals(indices) if show_pages else '')
+
+    def _sync_page_actions(self, enabled):
+        selected = len(self.ws.selected)
+        can_remove = enabled and selected < len(self.ws.pages)
+        self.delete_action.setEnabled(can_remove)
+        for button in self._selection_buttons:
+            button.setEnabled(can_remove if button in self._delete_buttons else enabled)
+        if self._arrange_ready:
+            label = tr('删除 {p0} 页', p0=selected) if selected else tr('删除页面')
+            self.arrange_delete.setText(label)
+            self.arrange_delete.setAccessibleName(label)
+            self.arrange_sel.setFullText(self._selection_caption(show_pages=True))
+            self._fit_arrange_commands()
+        for button in self._delete_buttons:
+            button.setToolTip(tr('至少保留 1 页才能保存。') if enabled and not can_remove else
+                              tr('删除 {p0} 页', p0=selected) if selected else tr('删除所选页'))
 
     def _sync_selection(self, *, reading_only=False, origin=None) -> None:
         n = len(self.ws.pages)
@@ -4042,15 +5062,46 @@ class MainWindow(QMainWindow):
         self._sync_selection()
         self._update_preview()
 
+    def _select_all_in_focus(self) -> None:
+        panel = getattr(self, 'outline_panel', None)
+        if panel is not None and panel.tree.hasFocus():
+            panel.select_all()
+        else:
+            self.select_all_pages()
+
     def select_all_pages(self) -> None:
         # 输入框里的 Ctrl+A 由 QLineEdit 自己经 ShortcutOverride 吃掉，不会走到这里；
         # 而工具栏按钮和菜单项不抢焦点，照着焦点判断反而会把「全选」变成选中框里的文字。
         self.ws.select_every_page()
         self._sync_selection()
         self._update_preview()
+        if self._in_arrange() and self.arrange_preview is not None:
+            self.arrange_preview.selection_bar.show_for_selection()
 
     def eventFilter(self, obj, event) -> bool:
         kind = event.type()
+        if kind in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress) and self._handle_review_paste(obj, event):
+            return True
+        if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.TabletPress, QEvent.Type.TouchBegin):
+            help_button = getattr(self, 'help_button', None)
+            if help_button is not None:
+                help_button.set_keyboard_cue(False)
+        if (kind in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress)
+                and event.key() == Qt.Key.Key_Escape
+                and not QApplication.activePopupWidget() and not QApplication.activeModalWidget()):
+            tools = getattr(self, 'annotation_tools', None)
+            if (tools is not None and isinstance(obj, QWidget)
+                    and (obj in (tools.view, tools.view.viewport(), tools)
+                         or tools.isAncestorOf(obj) or tools.view.viewport().isAncestorOf(obj))
+                    and tools.cancel_tool(event)):
+                return True
+        if (kind == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape
+                and hasattr(self, 'immersive') and self.immersive.borderless
+                and isinstance(obj, QWidget) and (obj is self or self.isAncestorOf(obj))
+                and not QApplication.activePopupWidget() and not QApplication.activeModalWidget()):
+            self.immersive.borderless_action.setChecked(False)
+            event.accept()
+            return True
         if (kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
                      QEvent.Type.MouseButtonDblClick, QEvent.Type.Wheel,
                      QEvent.Type.KeyPress, QEvent.Type.ShortcutOverride,
@@ -4080,6 +5131,17 @@ class MainWindow(QMainWindow):
             and event.type() == QEvent.Type.Resize
             and not getattr(self, '_applying_zoom', False)
         ):
+            self._zoom_animation.stop()
+            pending = getattr(self, '_pending_anchor_pin', None)
+            if pending is not None:
+                scene_anchor, viewport_anchor, factor, generation, deadline = pending
+                if time.monotonic() > deadline:
+                    self._pending_anchor_pin = None
+                elif (preview.layout_generation == generation
+                        and abs(preview.transform().m11() - factor) <= 0.0001):
+                    self._pending_anchor_pin = None
+                    QTimer.singleShot(0, lambda sa=scene_anchor, va=viewport_anchor, f=factor, g=generation:
+                                      self._apply_pending_anchor_pin(sa, va, f, g))
             # 等 Qt 完成本轮滚动条布局再缩放，避免在 Resize 内改变场景后反复触发 Resize。
             # 连续拖动时每帧合并一次，不反复推迟到拖动结束。
             if not self._view_zoom_timer.isActive():
@@ -4116,6 +5178,19 @@ class MainWindow(QMainWindow):
             )
 
     def _toggle_max(self) -> None:
+        if sys.platform == 'win32' and QGuiApplication.platformName() == 'windows':
+            try:
+                from ctypes import wintypes
+                self._enable_native_frame()
+                show = ctypes.windll.user32.ShowWindow
+                show.argtypes = [wintypes.HWND, ctypes.c_int]
+                show.restype = wintypes.BOOL
+                # Qt 的无边框最大化用 MoveWindow，绕过了系统过渡动画。
+                show(int(self.winId()), 9 if self.isMaximized() else 3)  # SW_RESTORE / SW_MAXIMIZE
+                self._sync_chrome()
+                return
+            except (AttributeError, OSError):
+                pass
         if self.isMaximized():
             self.showNormal()
         else:
@@ -4132,7 +5207,7 @@ class MainWindow(QMainWindow):
         btn = getattr(self, "btn_max", None)
         if btn is not None:
             name = "win-restore" if maximized else "win-max"
-            label = "还原" if maximized else "最大化"
+            label = tr('还原') if maximized else tr('最大化')
             btn.setIcon(toolbar_icon(name, "#134E4A", CAPTION_PX))
             btn.setToolTip(label)
             btn.setStatusTip(label)
@@ -4148,10 +5223,15 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._elide_title()
+        self._fit_workbench()
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape and not (
                 QApplication.activePopupWidget() or QApplication.activeModalWidget()):
+            if self.immersive.borderless:
+                self.immersive.borderless_action.setChecked(False)
+                event.accept()
+                return
             if self.immersive.expanded:
                 self.immersive.collapse()
                 self.preview_view.setFocus()
@@ -4164,7 +5244,8 @@ class MainWindow(QMainWindow):
         super().keyPressEvent(event)
 
     def _enable_native_frame(self) -> None:
-        if sys.platform != "win32" or QGuiApplication.platformName() != "windows":
+        if (sys.platform != "win32" or QGuiApplication.platformName() != "windows"
+                or self.isFullScreen()):
             return
         try:
             from ctypes import wintypes
@@ -4179,9 +5260,10 @@ class MainWindow(QMainWindow):
                                            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
             user32.SetWindowPos.restype = wintypes.BOOL
             style = user32.GetWindowLongPtrW(hwnd, -16)
-            # FramelessWindowHint 会去掉 WS_THICKFRAME；只返回边缘编码不足以启动系统拖拽。
-            if not style & 0x00040000:
-                user32.SetWindowLongPtrW(hwnd, -16, style | 0x00040000)
+            # 保留系统动画和拖拽所需的窗口样式；Qt 仍负责隐藏原生标题栏。
+            frame_style = WS_CAPTION | WS_THICKFRAME
+            if style & frame_style != frame_style:
+                user32.SetWindowLongPtrW(hwnd, -16, style | frame_style)
                 user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0037)
             class MARGINS(ctypes.Structure):
                 _fields_ = [
@@ -4191,9 +5273,10 @@ class MainWindow(QMainWindow):
                     ("cyBottomHeight", ctypes.c_int),
                 ]
 
-            ctypes.windll.dwmapi.DwmExtendFrameIntoClientArea(
-                int(self.winId()), ctypes.byref(MARGINS(1, 1, 1, 1))
-            )
+            extend = ctypes.windll.dwmapi.DwmExtendFrameIntoClientArea
+            extend.argtypes = [wintypes.HWND, ctypes.POINTER(MARGINS)]
+            extend.restype = ctypes.c_long
+            extend(hwnd, ctypes.byref(MARGINS(1, 1, 1, 1)))
         except Exception:
             pass
 
@@ -4205,6 +5288,29 @@ class MainWindow(QMainWindow):
                 import ctypes.wintypes
 
                 msg = ctypes.wintypes.MSG.from_address(int(message))
+                if msg.message == WM_NCCALCSIZE and msg.wParam and not self.isFullScreen():
+                    user32 = ctypes.windll.user32
+                    user32.IsZoomed.argtypes = [ctypes.wintypes.HWND]
+                    user32.IsZoomed.restype = ctypes.wintypes.BOOL
+                    if user32.IsZoomed(msg.hWnd):
+                        # 原生最大化的外框可越过屏幕工作区，内容必须留在任务栏以内。
+                        class MONITORINFO(ctypes.Structure):
+                            _fields_ = [('cbSize', ctypes.wintypes.DWORD),
+                                        ('rcMonitor', ctypes.wintypes.RECT),
+                                        ('rcWork', ctypes.wintypes.RECT),
+                                        ('dwFlags', ctypes.wintypes.DWORD)]
+                        user32.MonitorFromWindow.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.DWORD]
+                        user32.MonitorFromWindow.restype = ctypes.wintypes.HANDLE
+                        user32.GetMonitorInfoW.argtypes = [ctypes.wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
+                        user32.GetMonitorInfoW.restype = ctypes.wintypes.BOOL
+                        monitor = MONITORINFO()
+                        monitor.cbSize = ctypes.sizeof(monitor)
+                        if user32.GetMonitorInfoW(user32.MonitorFromWindow(msg.hWnd, 2), ctypes.byref(monitor)):
+                            rect = ctypes.wintypes.RECT.from_address(msg.lParam)
+                            work = monitor.rcWork
+                            rect.left, rect.top = max(rect.left, work.left), max(rect.top, work.top)
+                            rect.right, rect.bottom = min(rect.right, work.right), min(rect.bottom, work.bottom)
+                            return True, 0
                 # 最大化按钮交给系统做命中测试后，Qt 收不到这块区域的鼠标移动，
                 # 悬停底色得按非客户区消息自己同步，否则三个按钮的反馈会不一致。
                 if msg.message in (WM_MOUSEMOVE, WM_NCMOUSEMOVE):
@@ -4248,7 +5354,7 @@ class MainWindow(QMainWindow):
     def _over_max_button(self, x: int, y: int) -> bool:
         """x/y 为客户区物理像素，与 WM_NCHITTEST 的坐标系一致。"""
         btn = getattr(self, "btn_max", None)
-        if btn is None:
+        if btn is None or not btn.isVisible():
             return False
         dpr = self.devicePixelRatioF()
         origin = btn.mapTo(self, QPoint(0, 0))
@@ -4268,7 +5374,14 @@ class MainWindow(QMainWindow):
         btn.style().polish(btn)
 
     def changeEvent(self, event) -> None:
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow() and hasattr(self, 'reading_history'):
+            self.reading_history.refresh()
+            if getattr(self, 'recent_files', None) is not None:
+                self.recent_files.sync_resume()
         if event.type() == QEvent.Type.WindowStateChange:
+            if hasattr(self, '_zoom_animation') and self._zoom_animation_running():
+                self._zoom_animation.stop()
+                self._view_zoom_timer.start()
             self._sync_chrome()
         if event.type() == QEvent.Type.DevicePixelRatioChange and hasattr(self, "arrange_view"):
             self._apply_thumb_size()
@@ -4323,37 +5436,48 @@ class MainWindow(QMainWindow):
         if self._in_arrange():
             self.arrange_zoom_in()
             return
-        self._set_zoom(self._zoom * ZOOM_STEP)
+        self._set_zoom(self._zoom * ZOOM_STEP, animate=True)
 
     def zoom_out(self) -> None:
         if self._in_arrange():
             self.arrange_zoom_out()
             return
-        self._set_zoom(self._zoom / ZOOM_STEP)
+        self._set_zoom(self._zoom / ZOOM_STEP, animate=True)
 
     def zoom_fit(self) -> None:
         if self._in_arrange():
             self.arrange_zoom_fit()
             return
-        self._set_zoom_mode('width')
+        self._set_zoom_mode('width', animate=True)
 
-    def _set_zoom_mode(self, mode) -> None:
+    def _set_zoom_mode(self, mode, *, animate=False, anchor: QPointF | None = None) -> None:
+        self._zoom_animation.stop()
+        self._zoom_anchor = None
+        if mode != 'custom':
+            self._custom_zoom_padding = (0.0, 0.0)
         self._zoom_mode = mode
         self.reading_zoom_actions[mode].setChecked(True)
         self.reading_orb.sync()
-        self._apply_view_zoom()
+        self._apply_view_zoom(animate=animate, anchor=anchor)
         self._preview_timer.start()
         index = self.ws.preview_index()
-        if index is not None and mode != 'custom':
+        if index is not None and mode != 'custom' and not self._zoom_animation_running():
             self.preview_view.jump_to_page(index)
 
-    def _on_zoom_steps(self, steps: int) -> None:
-        self._set_zoom(zoom_by_steps(self._zoom, steps, ZOOM_STEP))
+    def _on_zoom_steps(self, steps: int, anchor: QPointF | None = None) -> None:
+        base_zoom = self._zoom
+        if anchor is not None and self._zoom_animation_running():
+            # 若打断正在进行的工具栏缩放动画，从当前可见插值倍率继续算步进，避免画面突然回跳。
+            current_scale = self.preview_view.transform().m11()
+            if current_scale > 0:
+                base_zoom = current_scale / PDF_LOGICAL_SCALE
+        # Ctrl+滚轮带鼠标锚点时直接即时落位，避免 160ms 动画拖尾导致连续换位缩放发漂。
+        self._set_zoom(zoom_by_steps(base_zoom, steps, ZOOM_STEP), animate=anchor is None, anchor=anchor)
 
-    def _set_zoom(self, value: float) -> None:
+    def _set_zoom(self, value: float, *, animate=False, anchor: QPointF | None = None) -> None:
         zoom = max(ZOOM_MIN, min(ZOOM_MAX, round(value, 3)))
         self._zoom = zoom
-        self._set_zoom_mode('custom')
+        self._set_zoom_mode('custom', animate=animate, anchor=anchor)
 
     def arrange_zoom_in(self) -> None:
         self._set_arrange_zoom(self._arrange_zoom * ARRANGE_ZOOM_STEP)
@@ -4386,12 +5510,17 @@ class MainWindow(QMainWindow):
         if index is None or not view.page_rects or self._zoom_mode not in ('width', 'page'):
             return self._zoom * PDF_LOGICAL_SCALE
         rect = view._scene.sceneRect() if view.spread and self._zoom_mode == 'width' else view.spread_rect(index)
-        available_width = view.viewport().width() - 24
-        if self._zoom_mode == 'width' and len(view.page_rects) == 1 and not view.verticalScrollBar().isVisible():
-            available_width -= view.verticalScrollBar().sizeHint().width()
-        factor = max(1, available_width) / max(1, rect.width())
+        # Continuous pages share a scale; changing the current page must not zoom the viewport.
+        width, height = (rect.width(), rect.height()) if view.spread else view.fit_page_size
+        available_width = view.viewport().width()
+        if self._zoom_mode == 'width':
+            # 固定预留竖向滚动条空间，避免滚动条显隐反复改变适宽倍率。
+            available_width = view.maximumViewportSize().width()
+            if not view.borderless:
+                available_width -= view.verticalScrollBar().sizeHint().width()
+        factor = max(1, available_width - 24) / max(1, width)
         if self._zoom_mode == 'page':
-            factor = min(factor, max(1, view.viewport().height() - 24) / max(1, rect.height()))
+            factor = min(factor, max(1, view.viewport().height() - 24) / max(1, height))
         return factor
 
     def _preview_render_width(self, index=None) -> int:
@@ -4419,14 +5548,19 @@ class MainWindow(QMainWindow):
             self._sync_controls()
         else:
             self._sync_page_navigation()
-            selected = bool(self.ws.target_indices()) and not self._controls_read_only
-            self.delete_action.setEnabled(selected)
-            for button in self._selection_buttons:
-                button.setEnabled(selected)
+            selected = bool(self.ws.target_indices()) and not self._controls_read_only_reason
+            self._sync_page_actions(selected)
+            if self._tools_ready:
+                self._sync_tool_selection()
         self.find_action.setEnabled(bool(self.ws.pages))
         self.search_bar.sync_document()
         self.text_selection.sync()
         self.region_capture.sync()
+        if getattr(self, '_translation', None) is not None:
+            if self._layout_pages is not self.ws.pages:
+                self._translation.sync_document()
+            else:
+                self._translation.region_tool.sync()
         if hasattr(self, 'image_tools'):
             self.image_tools.sync()
         if self.ws.pages:
@@ -4464,6 +5598,19 @@ class MainWindow(QMainWindow):
                 self.arrange_preview.hide()
             self._layout_pages = self.ws.pages
             self.rendering.set_pages(self.ws.pages)
+            # Changing the render generation drops outstanding results without completing them.
+            self._preview_busy = False
+            if self._detail_busy:
+                self._detail_key = None
+                self._detail_busy = False
+            for index in self._other_detail_keys.keys() | view._other_details.keys():
+                detail = self._other_detail_keys.get(index)
+                if detail is None or index >= len(self.ws.pages) or detail[:3] != self.ws.pages[index].render_key:
+                    view.clear_detail(index)
+                    self._other_detail_keys.pop(index, None)
+                elif index in self._other_detail_pending:
+                    self._other_detail_keys.pop(index)
+            self._other_detail_pending.clear()
         if layout_changed or mode_changed:
             signature = tuple((p.source_id, p.source_page, p.rotation) for p in self.ws.pages)
             geometry_changed = view.set_pages(signature, [self.store.page_size(p) for p in self.ws.pages], columns=columns)
@@ -4487,12 +5634,13 @@ class MainWindow(QMainWindow):
             for key in list(self._page_images):
                 if key not in live:
                     self._page_image_bytes -= self._page_images.pop(key).sizeInBytes()
+                    self._reader_image_keys.discard(key)
             self._sync_page_navigation()
-        caption = self._selection_caption()
         arrange_sel = getattr(self, "arrange_sel", None)
         if arrange_sel is not None:
-            arrange_sel.setText(caption)
+            arrange_sel.setFullText(self._selection_caption(show_pages=True))
         if not self.ws.pages:
+            self._zoom_animation.stop()
             self._zoom_mode = 'page'
             self._preview_busy = False
             self._invalidate_detail_requests()
@@ -4506,18 +5654,25 @@ class MainWindow(QMainWindow):
             self.preview_view.clear_photo()
             if self._opening_paths:
                 name = os.path.basename(self._opening_paths[0])
-                self.preview_loading.setText(f"正在打开 PDF…\n{name}")
+                self.preview_loading.setText(tr('正在打开 PDF…\n{p0}', p0=f'{name}'))
                 self.preview_stack.setCurrentWidget(self.preview_loading)
             else:
-                self.preview_stack.setCurrentIndex(0)
+                if self.preview_empty is None:
+                    from app.recentui import ReadingHome
+                    self.preview_empty = ReadingHome(self)
+                    self.welcome_open = self.preview_empty.open_button
+                    self.recent_files = self.preview_empty.recent
+                    self.preview_stack.addWidget(self.preview_empty)
+                self.preview_stack.setCurrentWidget(self.preview_empty)
             self.details.setText("")
             self.banner.setText("")
             self._update_render_progress()
             self.statusBar().showMessage(self._status_line())
             return
-        self.preview_stack.setCurrentIndex(1)
+        self.preview_stack.setCurrentWidget(self.preview_view)
+        caption = self._selection_caption()
         if caption:
-            self.banner.setText(f"{caption}。旋转、删除、抽取作用于已选页面。")
+            self.banner.setText(tr('{p0}。旋转、删除、抽取作用于已选页面。', p0=f'{caption}'))
         else:
             self.banner.setText("")
         if not lightweight:
@@ -4537,20 +5692,16 @@ class MainWindow(QMainWindow):
         try:
             wpt, hpt = self.store.page_size(page)
             source_rotation = self.store.source_rotation(page)
-            note = f" · 源文件已旋转 {source_rotation}°" if source_rotation else ""
+            note = tr(' · 源文件已旋转 {p0}°', p0=f'{source_rotation}') if source_rotation else ""
             label = self.store.page_label(page)
             if label is not None:
-                note += f" · 阅读器标签：{label or '未编号'}"
+                note += tr(' · 阅读器标签：{p0}', p0=f"{label or '未编号'}")
             self.details.setText(
-                f"工作区第 {idx + 1} / {len(self.ws.pages)} 页 · "
-                f"来自 {os.path.basename(page.source_path)} 原第 {page.source_page + 1} 页 · "
-                f"{wpt:.0f}×{hpt:.0f} pt · 本次旋转 {page.rotation}°{note}"
+                tr('工作区第 {p0} / {p1} 页 · 来自 {p2} 原第 {p3} 页 · {p4}×{p5} pt · 本次旋转 {p6}°{p7}', p0=f'{idx + 1}', p1=f'{len(self.ws.pages)}', p2=f'{os.path.basename(page.source_path)}', p3=f'{page.source_page + 1}', p4=f'{wpt:.0f}', p5=f'{hpt:.0f}', p6=f'{page.rotation}', p7=f'{note}')
             )
         except Exception:
-            self.details.setText(f"工作区第 {idx + 1} 页")
-        self._request_preview(page)
-        if (layout_changed or changed) and self._preview_image is not None:
-            self._show_preview_image()
+            self.details.setText(tr('工作区第 {p0} 页', p0=f'{idx + 1}'))
+        self._request_preview(page, redisplay=layout_changed or changed)
         if changed and not self._scroll_navigation:
             self._apply_view_zoom()
             if anchor is not None and self._zoom_mode != 'page':
@@ -4559,6 +5710,7 @@ class MainWindow(QMainWindow):
                 view.centerOn(x, rect.top() + anchor.y())
             else:
                 view.jump_to_page(idx)
+            self._scroll_y = view.mapToScene(view.viewport().rect()).boundingRect().top()
         if geometry_changed:
             view.view_changed.emit()
         self._schedule_reading_update()
@@ -4586,12 +5738,14 @@ class MainWindow(QMainWindow):
             self._reading_scrolled()
             self._detail_timer.start()
         self.rendering._dispatch()
+        self._history_timer.start()
 
     def _reading_preload_ready(self) -> bool:
         return (bool(self.ws.pages) and self.preview_view.isVisible() and not self.isMinimized()
                 and not self._in_arrange() and not self._scrolling
                 and not self._preview_busy and not self._detail_busy and not self._other_detail_pending
                 and not self._detail_timer.isActive() and not self._view_zoom_timer.isActive()
+                and not self._zoom_animation_running()
                 and not self._preview_timer.isActive() and not self._reading_settle_timer.isActive()
                 and not self._saving and not self._confirming_leave
                 and not self.search_bar.busy
@@ -4630,7 +5784,7 @@ class MainWindow(QMainWindow):
                     else item.pixmap().width() >= image.width())):
                 continue
             view.set_neighbor(index, image)
-            view.set_note_markers(index, self.store.cached_annotations(page))
+            view.set_note_markers(index, self.store.cached_note_markers(page))
             self._neighbor_keys[index] = page.render_key
         for index in view.visible_pages(visible):
             if not self._reading_cache.regions.get(self.ws.pages[index].render_key):
@@ -4649,14 +5803,20 @@ class MainWindow(QMainWindow):
 
     def _reading_scrolled(self) -> None:
         view = self.preview_view
-        if not self.ws.pages or not view.isVisible() or self._in_arrange() or not view.page_rects:
+        if (not self.ws.pages or not view.isVisible() or self._in_arrange() or not view.page_rects
+                or self._zoom_animation_running()):
             return
+        if len(view.page_rects) != len(self.ws.pages):
+            return  # A tab switch or page edit can briefly leave the previous layout visible.
         visible = view.mapToScene(view.viewport().rect()).boundingRect()
         if not self._preparation_timer.isActive():
             self._preparation_timer.start()
-        if self._scroll_y is not None and abs(visible.top() - self._scroll_y) > .1:
+        moved = self._scroll_y is not None and abs(visible.top() - self._scroll_y) > .1
+        if moved:
             self._scroll_direction = 1 if visible.top() > self._scroll_y else -1
         self._scroll_y = visible.top()
+        candidates = list(view.visible_pages(visible))
+        current = self.ws.preview_index()
         # 整页居中时短页上方可能仍露出上一页，必须按中心判断当前页。
         y = (visible.center().y() if self._zoom_mode == 'page'
              else visible.top() + min(visible.height() / 4, 100))
@@ -4664,7 +5824,17 @@ class MainWindow(QMainWindow):
         hit = view.page_at_point(QPointF(visible.center().x(), y))
         if hit >= 0 and not view.page_rects[index].intersects(visible):
             index = hit
-        if index != self.ws.preview_index() and (self._scrolling or index != view.active_page):
+        if not view.spread and not moved and current in candidates:
+            # 手动跳页或缩放后，即使短页旁还露着邻页，也保留刚定位的页。
+            index = current
+        elif self._zoom_mode != 'page' and not view.spread:
+            if len(candidates) == 1:
+                index = candidates[0]
+            else:
+                index = next((page for page in candidates
+                              if visible.intersected(view.page_rects[page]).height() > visible.height() / 2),
+                             index)
+        if index != current and (self._scrolling or index != view.active_page):
             self._scroll_navigation = True
             try:
                 if len(self.ws.selected) == 1 and not self.ws.select_all:
@@ -4675,9 +5845,10 @@ class MainWindow(QMainWindow):
                 self._update_preview(lightweight=True)
             finally:
                 self._scroll_navigation = False
-        candidates = list(view.visible_pages(visible))
         if hasattr(self, 'outline_panel'):
             self.outline_panel.sync_position()
+        if getattr(self, '_translation', None) is not None:
+            self._translation.sync_page()
         # 按当前显示清晰度预备上下各三页；高倍率下优先留住最近的页面。
         wanted = set(candidates)
         widths = {i: self._preview_render_width(i) for i in wanted | {index}}
@@ -4734,7 +5905,7 @@ class MainWindow(QMainWindow):
             page_key = page.render_key
             existing = view.neighbors.get(i)
             if existing is not None and (native_width_matches(existing.pixmap().width(), width)
-                                         if entry is not None else existing.pixmap().width() >= width):
+                                         if entry is not None or not self._scrolling else existing.pixmap().width() >= width):
                 self._neighbor_pending.discard(key)
                 continue
             cached = self._page_images.get(page_key)
@@ -4749,15 +5920,15 @@ class MainWindow(QMainWindow):
                     cached = thumb[0].toImage()
             if cached is not None and existing is None and i in candidates:
                 view.set_neighbor(i, cached)
-                view.set_note_markers(i, self.store.cached_annotations(page))
+                view.set_note_markers(i, self.store.cached_note_markers(page))
                 self._neighbor_keys[i] = page_key
             if cached is not None and (native_width_matches(cached.width(), width)
-                                       if entry is not None else cached.width() >= width):
+                                       if entry is not None or not self._scrolling else cached.width() >= width):
                 if page_key in self._page_images:
                     self._page_images.move_to_end(page_key)
                 if i in candidates:
                     view.set_neighbor(i, cached)
-                    view.set_note_markers(i, self.store.cached_annotations(page))
+                    view.set_note_markers(i, self.store.cached_note_markers(page))
                     self._neighbor_keys[i] = page_key
                 self._neighbor_pending.discard(key)
                 continue
@@ -4798,14 +5969,15 @@ class MainWindow(QMainWindow):
                 self._neighbor_keys[key[1]] = page.render_key
                 best = self._page_images.get(page.render_key, image)
                 view.set_neighbor(key[1], best)
-                view.set_note_markers(key[1], self.store.cached_annotations(page))
+                view.set_note_markers(key[1], self.store.cached_note_markers(page))
                 self._preparation_timer.start()
                 if not self._scrolling:
                     self._detail_timer.start()
         self._update_render_progress()
 
-    def _cache_page_image(self, key, image, *, preferred_width=None) -> None:
-        self._reading_cache.put_page(key, image)
+    def _cache_page_image(self, key, image, *, preferred_width=None, reader=True, persist=True) -> None:
+        if reader and persist:
+            self._reading_cache.put_page(key, image)
         old = self._page_images.get(key)
         if old is not None and old.width() >= image.width() and (
                 preferred_width is None or native_width_matches(old.width(), preferred_width)
@@ -4815,14 +5987,39 @@ class MainWindow(QMainWindow):
         if old is not None:
             self._page_image_bytes -= self._page_images.pop(key).sizeInBytes()
         self._page_images[key] = image
+        if reader:
+            self._reader_image_keys.add(key)
+        else:
+            self._reader_image_keys.discard(key)
         self._page_image_bytes += image.sizeInBytes()
         while self._page_image_bytes > READING_CACHE_BYTES:
-            _, dropped = self._page_images.popitem(last=False)
+            dropped_key, dropped = self._page_images.popitem(last=False)
+            self._reader_image_keys.discard(dropped_key)
             self._page_image_bytes -= dropped.sizeInBytes()
         self.rendering.diagnostics.record("memory", reading_cache_bytes=self._page_image_bytes,
             displayed_pages=len(self.preview_view.neighbors) + 1)
 
-    def _request_preview(self, page) -> None:
+    def _reuse_note_page_image(self, index, before, after):
+        # Reader images leave standard note icons to the foreground layer.
+        if before not in self._reader_image_keys:
+            return
+        image = self._page_images[before]
+        self._cache_page_image(after, image, persist=False)
+        if index == self.preview_view.active_page:
+            if (self._preview_key is not None and self._preview_key[:3] == before
+                    and self._preview_image is not None and self._preview_image.cacheKey() == image.cacheKey()):
+                self._preview_key = (*after, self._preview_image.width())
+                self._preview_busy = False
+            if self._detail_key and self._detail_key[:3] == before and not self._detail_busy:
+                self._detail_key = (*after, *self._detail_key[3:])
+        elif self._neighbor_keys.get(index) == before:
+            self.preview_view.set_neighbor(index, image)
+            self._neighbor_keys[index] = after
+            detail = self._other_detail_keys.get(index)
+            if detail and detail[:3] == before and index not in self._other_detail_pending:
+                self._other_detail_keys[index] = (*after, *detail[3:])
+
+    def _request_preview(self, page, *, redisplay=False) -> None:
         self.store._active_render_key = page.render_key
         if self._in_arrange():
             self._preview_busy = False
@@ -4860,23 +6057,28 @@ class MainWindow(QMainWindow):
             self._preview_key = (*key[:3], cached.width())
             self._preview_image = cached
             self._preview_busy = False
-            self._show_preview_image()
+            redisplay = True
             self.rendering.diagnostics.record("cache", hit=True, draft=self._scrolling)
+        # A cached edit can also change the layout revision. Show the frame
+        # once for both reasons; showing it already applies the view zoom.
+        if redisplay and self._preview_image is not None:
+            self._show_preview_image()
         if self._preview_image is not None and self._preview_key is not None and key[:3] == self._preview_key[:3]:
             rendered = self._preview_image.width()
             if width > rendered:
                 # 放大：只容忍极小的拉伸，否则画面会越来越糊。
                 enough = rendered * PREVIEW_UPSCALE_SLACK >= width
             else:
-                # 缩小：已有更高分辨率的图，直接缩着看即可——缩放在这一步是完全免费的。
-                # 上界是为了不让一张超大图被反复重采样，超过就重渲染一张小图（小图很快）。
+                # 滚动期间可先复用旧图；停稳后仍须匹配实际显示密度，
+                # 像素更多的旧图缩放后不一定比原生尺寸清晰。
                 enough = self._scrolling or rendered <= width * PREVIEW_REUSE_RATIO
             if enough:
-                enough = entry is None or native_width_matches(rendered, width)
+                enough = native_width_matches(rendered, width) or (self._scrolling and entry is None)
             if enough:
                 self._preview_key = (*key[:3], rendered)
                 self._preview_busy = False
-                self._apply_view_zoom()
+                if not redisplay:
+                    self._apply_view_zoom()
                 self._update_render_progress()
                 return
         if key == self._preview_key and self._preview_busy:
@@ -4917,7 +6119,7 @@ class MainWindow(QMainWindow):
             return
         if image is None or image.isNull():
             if error:
-                self.statusBar().showMessage("页面暂时无法加载，请重新选择该页重试。", 5000)
+                self.statusBar().showMessage(tr('页面暂时无法加载，请重新选择该页重试。'), 5000)
             return
         self._preview_image = image
         self._cache_page_image(key[:3], image, preferred_width=self._preview_render_width())
@@ -4935,7 +6137,7 @@ class MainWindow(QMainWindow):
 
     def _request_detail(self, *, cached_only=False) -> None:
         index = self.ws.preview_index()
-        if (index is None or self._in_arrange()
+        if (index is None or self._in_arrange() or self._zoom_animation_running()
                 or (not cached_only and (self._preview_image is None or self._preview_busy or self._scrolling))):
             return
         if self._preview_key is None or self._preview_key[:3] != self.ws.pages[index].render_key:
@@ -4967,6 +6169,10 @@ class MainWindow(QMainWindow):
                 view.clear_detail(page_index)
                 if primary:
                     self._detail_key, self._detail_busy = None, False
+                    # The cache pass has already checked the entire visible
+                    # area. No sharper render is due for this settled frame.
+                    if cached_only and len(visible_pages) == 1 and not self._preview_busy and not self._scrolling:
+                        self._detail_timer.stop()
                 else:
                     self._other_detail_keys.pop(page_index, None)
                     self._other_detail_pending.discard(page_index)
@@ -5050,14 +6256,14 @@ class MainWindow(QMainWindow):
 
     def _render_busy_message(self) -> str:
         if self._opening_paths and not self.ws.pages:
-            return "正在打开 PDF"
+            return tr('正在打开 PDF')
         if not self.ws.pages:
             return ""
         if self._in_arrange():
             view = self.arrange_view
             if any(view.visualRect(self.model.index(row)).intersects(view.viewport().rect())
                    for key in self.model.inflight for row in self.model._rows_by_key.get(key, ())):
-                return "正在生成缩略图"
+                return tr('正在生成缩略图')
             return ""
         index = self.ws.preview_index()
         if index is None:
@@ -5065,13 +6271,13 @@ class MainWindow(QMainWindow):
         key = self.ws.pages[index].render_key
         if ((self._preview_busy and self._preview_key is not None and self._preview_key[:3] == key)
                 or (self._detail_busy and self._detail_key is not None and self._detail_key[:3] == key)):
-            return "正在渲染页面"
+            return tr('正在渲染页面')
         if self.preview_view.spread:
             visible = set(self.preview_view.visible_pages(
                 self.preview_view.mapToScene(self.preview_view.viewport().rect()).boundingRect()))
             if (self._other_detail_pending & visible or any(k[0] == self.preview_view.layout_generation
                     and k[1] in visible for k in self._neighbor_pending)):
-                return "正在渲染页面"
+                return tr('正在渲染页面')
         return ""
 
     def _update_render_progress(self) -> None:
@@ -5112,7 +6318,7 @@ class MainWindow(QMainWindow):
             return
         self.preview_view.set_photo(pix, max(self.devicePixelRatioF(), 1.0), self.store.page_size(self.ws.pages[index]))
         page = self.ws.pages[index]
-        self.preview_view.set_note_markers(index, self.store.cached_annotations(page))
+        self.preview_view.set_note_markers(index, self.store.cached_note_markers(page))
         self._shown_page = (page.page_id, page.rotation)
         self._preparation_timer.start()
         mark("first_page_ready")
@@ -5161,7 +6367,7 @@ class MainWindow(QMainWindow):
             return
         if key[0] == 'metadata':
             for index in self.model._rows_by_key.get(key[1:], ()):
-                self.preview_view.set_note_markers(index, result.value)
+                self.preview_view.set_note_markers(index, result.value['note_rects'])
             self.preview_view.viewport().update()
             mark('document_metadata_ready', request_id=int(key[1].split(':', 1)[0]))
             return
@@ -5175,27 +6381,144 @@ class MainWindow(QMainWindow):
         else:
             self._preparation_timer.start()
 
-    def _apply_view_zoom(self) -> None:
+    def _zoom_animation_running(self) -> bool:
+        return self._zoom_animation.state() == QVariantAnimation.State.Running
+
+    def _scene_anchor_at(self, viewport_anchor: QPointF) -> QPointF:
+        view = self.preview_view
+        inv, invertible = view.viewportTransform().inverted()
+        return inv.map(viewport_anchor) if invertible else view.mapToScene(viewport_anchor.toPoint())
+
+    def _zoom_center_for_anchor(self, scene_anchor: QPointF, viewport_anchor: QPointF, factor: float) -> QPointF:
+        viewport = self.preview_view.viewport()
+        viewport_center = QPointF(viewport.width() / 2.0, viewport.height() / 2.0)
+        return scene_anchor - (viewport_anchor - viewport_center) / max(factor, 0.001)
+
+    def _apply_pending_anchor_pin(self, scene_anchor: QPointF, viewport_anchor: QPointF,
+                                  factor: float, generation: int) -> None:
+        if self._closing or self._zoom_animation_running():
+            return
+        view = self.preview_view
+        if view.layout_generation != generation or abs(view.transform().m11() - factor) > 0.0001:
+            return
+        updating = self._reader_updating
+        self._applying_zoom = self._reader_updating = True
+        try:
+            self._pin_scene_anchor(scene_anchor, viewport_anchor)
+            view.view_changed.emit()
+        finally:
+            self._reader_updating = updating
+            self._applying_zoom = False
+
+    def _clear_pending_anchor_pin(self, token: tuple) -> None:
+        if self._pending_anchor_pin == token:
+            self._pending_anchor_pin = None
+
+    def _pin_scene_anchor(self, scene_anchor: QPointF, viewport_anchor: QPointF) -> None:
+        """按实际视口坐标精确微调滚动条，消除 centerOn 取整与滚动条显隐引起的跳变。"""
+        view = self.preview_view
+        h = view.horizontalScrollBar()
+        v = view.verticalScrollBar()
+        rtl = view.isRightToLeft()
+        for _ in range(2):
+            mapped = view.viewportTransform().map(scene_anchor)
+            dx = mapped.x() - viewport_anchor.x()
+            dy = mapped.y() - viewport_anchor.y()
+            if abs(dx) <= 0.5 and abs(dy) <= 0.5:
+                break
+            if h.maximum() > h.minimum():
+                h.setValue(h.value() + (-round(dx) if rtl else round(dx)))
+            if v.maximum() > v.minimum():
+                v.setValue(v.value() + round(dy))
+
+    def _custom_padding_for_anchor(self, content: QRectF, scene_anchor: QPointF,
+                                   viewport_anchor: QPointF, factor: float) -> tuple[float, float]:
+        """计算光标锚点缩放所需的画布余量（像素），避免低倍率下因无滚动余量退化为图纸中心缩放。"""
+        viewport = self.preview_view.viewport()
+        vp_w = max(1.0, float(viewport.width()))
+        vp_h = max(1.0, float(viewport.height()))
+        safe_factor = max(factor, 0.001)
+        need_left = scene_anchor.x() - viewport_anchor.x() / safe_factor
+        need_right = scene_anchor.x() + (vp_w - viewport_anchor.x()) / safe_factor
+        need_top = scene_anchor.y() - viewport_anchor.y() / safe_factor
+        need_bottom = scene_anchor.y() + (vp_h - viewport_anchor.y()) / safe_factor
+        req_x = max(0.0, (content.left() - need_left) * safe_factor, (need_right - content.right()) * safe_factor)
+        req_y = max(0.0, (content.top() - need_top) * safe_factor, (need_bottom - content.bottom()) * safe_factor)
+        pad_x = min(vp_w * 0.5, max(10.0, req_x + 4.0)) if req_x > 10.0 else 0.0
+        pad_y = min(vp_h * 0.5, max(12.0, req_y + 4.0)) if req_y > 12.0 else 0.0
+        return (pad_x, pad_y)
+
+    def _animate_view_zoom(self, value) -> None:
+        if not self._zoom_animation_running() or self._closing:
+            return
+        interaction = self.reader_interaction
+        if interaction.busy_gesture(buttons=False) or interaction.origin is not None:
+            # 落笔、框选或拖动后冻结当前比例，避免内容继续移离鼠标。
+            self._zoom = self.preview_view.transform().m11() / PDF_LOGICAL_SCALE
+            self._set_zoom_mode('custom')
+            return
+        animation = self._zoom_animation
+        factor = math.exp(value)
+        anchor = self._zoom_anchor
+        center = None
+        if anchor is None:
+            progress = (value - animation.startValue()) / (animation.endValue() - animation.startValue())
+            center = self._zoom_start_center + (self._zoom_end_center - self._zoom_start_center) * progress
+        updating = self._reader_updating
+        self._applying_zoom = self._reader_updating = True
+        try:
+            view = self.preview_view
+            view.setTransform(QTransform.fromScale(factor, factor))
+            if anchor is not None:
+                center = self._zoom_center_for_anchor(anchor[0], anchor[1], factor)
+                view.centerOn(center)
+                self._pin_scene_anchor(anchor[0], anchor[1])
+            else:
+                view.centerOn(center)
+            view.view_changed.emit()
+        finally:
+            self._reader_updating = updating
+            self._applying_zoom = False
+
+    def _finish_zoom_animation(self) -> None:
+        if self._closing:
+            return
+        self._zoom_anchor = None
+        self._apply_view_zoom()
+        self.preview_view.view_changed.emit()
+        self._detail_timer.start()
+
+    def _apply_view_zoom(self, *, animate=False, anchor: QPointF | None = None) -> None:
         view = self.preview_view
         index = self.ws.preview_index()
         if (getattr(self, '_applying_zoom', False) or index is None
                 or not 0 <= index < len(view.page_rects)):
             return
+        factor = self._reading_scale(index)
+        context = (id(self.ws), view.layout_generation, index, self._zoom_mode, factor)
+        if self._zoom_animation_running() and self._zoom_animation_context == context and not animate:
+            return  # 新清晰图到达时换图，不打断当前缩放。
+        self._zoom_animation.stop()
+        self._zoom_anchor = None
         self._applying_zoom = True
         updating = self._reader_updating
         self._reader_updating = True
         try:
             mode = self._zoom_mode
+            zoom_anchor = None
+            if anchor is not None and mode == 'custom':
+                anchor_point = QPointF(anchor)
+                zoom_anchor = (self._scene_anchor_at(anchor_point), anchor_point)
             one_page = len(view.page_rects) == 1
             one_page_fit = mode == 'page' and one_page
             one_page_width = mode == 'width' and one_page
             # 连续双页按整份布局适宽，跨组刷新预览时不改变缩放与横向范围。
             rect = view._scene.sceneRect() if view.spread and mode == 'width' else view.spread_rect(index)
             view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-                if one_page_fit or one_page_width or (view.spread and mode in ('page', 'width'))
+                if view.borderless or one_page_fit or one_page_width or (view.spread and mode in ('page', 'width'))
                 else Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-                if one_page_fit else Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+                if view.borderless or one_page_fit else Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             factor = self._reading_scale(index)
             if mode in ('width', 'page'):
                 self._zoom = factor / PDF_LOGICAL_SCALE
@@ -5209,25 +6532,79 @@ class MainWindow(QMainWindow):
             if view.spread and mode in ('page', 'width'):
                 bounds = QRectF(rect.left(), bounds.top(), rect.width(), bounds.height())
             # 留出取整余量，避免“刚好适宽”也出现横向滚动条。
-            horizontal_padding = 10 / max(factor, .001)
+            horizontal_padding = 10.0
             # 单页完整显示由视图居中；按视口高度反算留白会让场景始终比视口高 4 像素。
-            vertical_padding = 10 if one_page_fit else 12
+            vertical_padding = 10.0 if one_page_fit else 12.0
             if mode == 'page' and not one_page_fit:
-                vertical_padding = max(vertical_padding, (view.viewport().height() - rect.height() * factor) / 2 + 2)
+                fit_height = rect.height() if view.spread else view.fit_page_size[1]
+                vertical_padding = max(vertical_padding, (view.viewport().height() - fit_height * factor) / 2 + 2)
+            elif mode == 'custom':
+                padding_key = (id(self.ws), view.layout_generation)
+                if self._custom_zoom_padding_key != padding_key:
+                    self._custom_zoom_padding = (0.0, 0.0)
+                    self._custom_zoom_padding_key = padding_key
+                if zoom_anchor is not None:
+                    self._custom_zoom_padding = self._custom_padding_for_anchor(
+                        bounds, zoom_anchor[0], zoom_anchor[1], factor
+                    )
+                elif abs(view.transform().m11() - factor) > 0.00001:
+                    # 同模式下执行无锚点缩放（如工具栏加减）时清空上次光标余量，避免残留多余空白区；
+                    # 倍率未变（如滚动条触发的延迟刷新）则保留余量，防止画面被拽回中心。
+                    self._custom_zoom_padding = (0.0, 0.0)
+                pad_x, pad_y = self._custom_zoom_padding
+                horizontal_padding = max(horizontal_padding, pad_x)
+                vertical_padding = max(vertical_padding, pad_y)
+            else:
+                self._custom_zoom_padding = (0.0, 0.0)
+                self._custom_zoom_padding_key = None
+            horizontal_padding /= max(factor, .001)
             vertical_padding /= max(factor, .001)
             bounds = bounds.adjusted(-horizontal_padding, -vertical_padding,
                                      horizontal_padding, vertical_padding)
             bounds_changed = view.sceneRect() != bounds
             if bounds_changed:
                 view.setSceneRect(bounds)
+            keep_center = self._scroll_navigation or self.reader_interaction.busy_gesture()
             if abs(view.transform().m11() - factor) <= 0.00001:
                 if bounds_changed:
-                    view.centerOn(rect.center() if mode == 'page' else center)
+                    if zoom_anchor is not None:
+                        view.centerOn(self._zoom_center_for_anchor(zoom_anchor[0], zoom_anchor[1], factor))
+                        self._pin_scene_anchor(zoom_anchor[0], zoom_anchor[1])
+                    else:
+                        view.centerOn(rect.center() if mode == 'page' and not keep_center else center)
                 return
             view.clear_detail()
             self._invalidate_detail_requests()
+            duration = (min(160, self.immersive._animation_duration())
+                        if animate and view.isVisible() and not self.reader_interaction.busy_gesture(buttons=False) else 0)
+            if duration > 0:
+                self._detail_timer.stop()
+                self._zoom_anchor = zoom_anchor
+                self._zoom_start_center = center
+                self._zoom_end_center = rect.center() if mode == 'page' and not keep_center else center
+                if mode == 'width':
+                    self._zoom_end_center = QPointF(rect.center().x(), rect.top() + view.viewport().height() / factor / 2 - 4)
+                if bounds_changed and zoom_anchor is not None:
+                    view.centerOn(self._zoom_center_for_anchor(zoom_anchor[0], zoom_anchor[1], view.transform().m11()))
+                    self._pin_scene_anchor(zoom_anchor[0], zoom_anchor[1])
+                self._zoom_animation_context = (id(self.ws), view.layout_generation, index, mode, factor)
+                self._zoom_animation.setDuration(duration)
+                # 对数插值让大跨度缩放也按相近的视觉速度变化。
+                self._zoom_animation.setStartValue(math.log(view.transform().m11()))
+                self._zoom_animation.setEndValue(math.log(factor))
+                self._zoom_animation.start()
+                return
             view.setTransform(QTransform.fromScale(factor, factor))
-            view.centerOn(rect.center() if mode == 'page' else center)
+            if zoom_anchor is not None:
+                view.centerOn(self._zoom_center_for_anchor(zoom_anchor[0], zoom_anchor[1], factor))
+                self._pin_scene_anchor(zoom_anchor[0], zoom_anchor[1])
+                # 滚动条显隐触发的 viewport Resize 可能晚于下一拍到达，保留 180ms 窗口兜底补偿并在超时后清理。
+                token = (zoom_anchor[0], zoom_anchor[1], factor, view.layout_generation, time.monotonic() + 0.18)
+                self._pending_anchor_pin = token
+                QTimer.singleShot(200, lambda t=token: self._clear_pending_anchor_pin(t))
+            else:
+                self._pending_anchor_pin = None
+                view.centerOn(rect.center() if mode == 'page' and not keep_center else center)
             view.view_changed.emit()
         finally:
             self._reader_updating = updating
@@ -5239,15 +6616,22 @@ class MainWindow(QMainWindow):
         if not self._allow_operation("modify"):
             return
         if not self.ws.target_indices():
-            self.statusBar().showMessage("请先选择页面")
+            self.statusBar().showMessage(tr('请先选择页面'))
             return
         self.ws.rotate(delta)
+
+    def undo_action_trigger(self):
+        if self.ws.undo_stack.undoText() == '删除页面':
+            self.undo_action.trigger()
 
     def delete_pages(self) -> None:
         if not self._allow_operation("modify"):
             return
         if not self.ws.target_indices():
-            self.statusBar().showMessage("请先选择页面")
+            self.statusBar().showMessage(tr('请先选择页面'))
+            return
+        if len(self.ws.target_indices()) == len(self.ws.pages):
+            self.statusBar().showMessage(tr('至少保留 1 页才能保存。'), 4000)
             return
         self.ws.delete_selected()
 
@@ -5256,18 +6640,20 @@ class MainWindow(QMainWindow):
             return False
         self._confirming_leave = True
         try:
+            if hasattr(self, 'outline_panel'):
+                self.outline_panel.finish_name_edit()
             tools = getattr(self, "annotation_tools", None)
             if tools is not None and not tools.finish_text_box():
                 return False
             if not self.ws.dirty:
                 return True
             box = QMessageBox(self)
-            box.setWindowTitle("未保存的更改")
-            box.setText("当前工作区有未保存的更改。")
-            box.setInformativeText("关闭或打开其他文件前，选择是否写入当前文档。")
-            save_btn = box.addButton("保存", QMessageBox.ButtonRole.AcceptRole)
-            discard_btn = box.addButton("不保存", QMessageBox.ButtonRole.DestructiveRole)
-            cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            box.setWindowTitle(tr('未保存的更改'))
+            box.setText(tr('当前工作区有未保存的更改。'))
+            box.setInformativeText(tr('关闭或打开其他文件前，选择是否写入当前文档。'))
+            save_btn = box.addButton(tr('保存'), QMessageBox.ButtonRole.AcceptRole)
+            discard_btn = box.addButton(tr('不保存'), QMessageBox.ButtonRole.DestructiveRole)
+            cancel = box.addButton(tr('取消'), QMessageBox.ButtonRole.RejectRole)
             box.setDefaultButton(save_btn)
             box.setEscapeButton(cancel)
             box.exec()
@@ -5282,6 +6668,18 @@ class MainWindow(QMainWindow):
     def _register_workspace(self, ws: Workspace) -> None:
         self.undo_group.addStack(ws.undo_stack)
         ws.undo_stack.indexChanged.connect(self._schedule_undo_refresh)
+
+    def _open_prepared_tab(self, ws, layout, zoom):
+        """A pending text edit can veto activation. Roll back the whole new tab."""
+        self._register_workspace(ws)
+        tab = _DocumentTab(ws=ws, reading_layout=layout, zoom_mode=zoom)
+        self._tabs.append(tab)
+        if self._activate_tab(tab.tab_id):
+            return True
+        self._tabs.remove(tab)
+        self.undo_group.removeStack(ws.undo_stack)
+        self._release_unused_docs()
+        return False
 
     @pyqtSlot()
     def _schedule_undo_refresh(self):
@@ -5315,28 +6713,45 @@ class MainWindow(QMainWindow):
         tab = self._active_tab()
         if tab is not None and hasattr(self, "tab_bar"):
             self.tab_bar.sync_tabs(self._tabs, self._active_tab_id)
-            if hasattr(self, 'immersive') and self.immersive.fullscreen:
+            can_merge = sum(is_pdf_workspace(tab.ws) for tab in self._tabs) >= 2
+            self.merge_open_button.setVisible(can_merge)
+            self.merge_open_action.setEnabled(can_merge)
+            if hasattr(self, 'immersive') and (self.immersive.fullscreen or self.immersive.borderless):
                 self.tab_bar.hide()
 
     def _save_current_tab_state(self) -> None:
         cur = self._active_tab()
         if cur is None:
             return
+        if self._zoom_animation_running():
+            self._zoom_animation.setCurrentTime(self._zoom_animation.duration())
         cur.zoom = self._zoom
         cur.zoom_mode = self._zoom_mode
         cur.reading_layout = self._reading_layout
         cur.arrange_zoom = self._arrange_zoom
-        cur.mode_index = self.stack.currentIndex()
         if hasattr(self, "preview_view"):
-            cur.scroll_y = self.preview_view.verticalScrollBar().value()
+            view = self.preview_view
+            cur.scroll_position = (view.horizontalScrollBar().value(), view.verticalScrollBar().value())
+        self._remember_reading_state()
+
+    def _allow_document_switch(self) -> bool:
+        if self._saving:
+            self.statusBar().showMessage(tr('正在保存，请在保存结束后切换或打开文档。'), 5000)
+            return False
+        return True
 
     def activate_tab(self, tab_id: int) -> bool:
+        return self._allow_document_switch() and self._activate_tab(tab_id)
+
+    def _activate_tab(self, tab_id: int) -> bool:
         target = self._get_tab(tab_id)
         if target is None:
             return False
         if tab_id == self._active_tab_id and self.ws is target.ws:
             self._sync_tab_bar()
             return True
+        if hasattr(self, 'outline_panel'):
+            self.outline_panel.finish_name_edit()
         tools = getattr(self, "annotation_tools", None)
         if tools is not None and not tools.finish_text_box():
             return False
@@ -5346,8 +6761,8 @@ class MainWindow(QMainWindow):
         self._reading_settle_timer.stop()
         self._preview_timer.stop()
         self._view_zoom_timer.stop()
+        self._zoom_animation.stop()
         self._detail_timer.stop()
-        self.arrange_view._drop_motion.stop()
         self.arrange_view._drop_fade.stop()
         self._neighbor_pending.clear()
         self._invalidate_detail_requests()
@@ -5367,14 +6782,15 @@ class MainWindow(QMainWindow):
             self.reading_layout_actions[target.reading_layout].setChecked(True)
         self._arrange_zoom = target.arrange_zoom
         self.arrange_zoom_label.setText(f"{int(round(self._arrange_zoom * 100))}%")
-        target_mode = target.mode_index if target.ws.pages else 0
-        if self.stack.currentIndex() != target_mode:
-            self.stack.setCurrentIndex(target_mode)
         self.refresh()
-        if target.scroll_y is not None and target.ws.pages:
-            self.preview_view.verticalScrollBar().setValue(target.scroll_y)
+        if target.scroll_position is not None and target.ws.pages:
+            x, y = target.scroll_position
+            self.preview_view.horizontalScrollBar().setValue(x)
+            self.preview_view.verticalScrollBar().setValue(y)
         elif target.ws.preview_index() is not None:
             self.preview_view.jump_to_page(target.ws.preview_index())
+        if not self.store.is_temporary_source(target.ws.path):
+            self.reading_history.touch(target.ws.path)
         return True
 
     def step_tab(self, delta: int) -> None:
@@ -5389,6 +6805,9 @@ class MainWindow(QMainWindow):
         self.activate_tab(ids[next_idx])
 
     def _confirm_leave_all_tabs(self) -> bool:
+        tools = getattr(self, 'annotation_tools', None)
+        if tools is not None and not tools.confirm_leave_note():
+            return False
         if not self.confirm_leave():
             return False
         for tab in list(self._tabs):
@@ -5403,24 +6822,31 @@ class MainWindow(QMainWindow):
         if self._saving or self._confirming_leave or getattr(self, "_task_dialog", None) is not None:
             return False
         if getattr(self, "_conv_thread", None) is not None:
-            self.statusBar().showMessage("请结束或取消转换后再关闭当前文件", 5000)
+            self.statusBar().showMessage(tr('请结束或取消转换后再关闭当前文件'), 5000)
             return False
         tab = self._get_tab(tab_id)
         if tab is None:
             return False
-        if tab.ws.dirty:
+        tools = getattr(self, 'annotation_tools', None)
+        if tools is not None and not tools.confirm_leave_note(tab.ws):
+            return False
+        if tab_id == self._active_tab_id or tab.ws.dirty:
             if self._active_tab_id != tab_id and not self.activate_tab(tab_id):
                 return False
             if not self.confirm_leave():
                 return False
+        if tools is not None:
+            tools.discard_note_for(tab.ws)
+        if tab_id == self._active_tab_id:
+            self._save_current_tab_state()
         if len(self._tabs) <= 1:
             self.search_bar.cancel()
             self._reading_timer.stop()
             self._reading_settle_timer.stop()
             self._preview_timer.stop()
             self._view_zoom_timer.stop()
+            self._zoom_animation.stop()
             self._detail_timer.stop()
-            self.arrange_view._drop_motion.stop()
             self.arrange_view._drop_fade.stop()
             if hasattr(self, "annotation_tools"):
                 self.annotation_tools.deactivate()
@@ -5429,13 +6855,13 @@ class MainWindow(QMainWindow):
             tab.zoom_mode = "page"
             tab.reading_layout = "single"
             tab.arrange_zoom = 1.0
-            tab.mode_index = 0
-            tab.scroll_y = None
+            tab.scroll_position = None
             self.refresh()
             self.stack.setCurrentIndex(0)
             self._release_unused_docs()
-            self.welcome_open.setFocus()
-            self.statusBar().showMessage("已关闭当前文件，返回首页", 5000)
+            if self.preview_empty is not None:
+                self.welcome_open.setFocus()
+            self.statusBar().showMessage(tr('已关闭当前文件，返回首页'), 5000)
             return True
 
         idx = self._tabs.index(tab)
@@ -5447,19 +6873,24 @@ class MainWindow(QMainWindow):
         else:
             self._sync_tab_bar()
         self._release_unused_docs()
-        self.statusBar().showMessage("已关闭标签页", 4000)
+        self.statusBar().showMessage(tr('已关闭标签页'), 4000)
         return True
 
     def close_current_file(self) -> None:
         self.close_tab(self._active_tab_id)
 
     def open_files(self) -> None:
-        paths, _ = QFileDialog.getOpenFileNames(self, "打开 PDF / OFD / 图片", "",
-            "PDF / OFD / 图片 (*.pdf *.ofd *.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)")
+        if not self._allow_document_switch():
+            return
+        paths, _ = QFileDialog.getOpenFileNames(self, tr('打开 PDF / OFD / 图片'), "",
+            tr('PDF / OFD / 图片 (*.pdf *.ofd *.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)'))
         if paths:
             self.open_files_in_tabs(paths)
 
-    def open_files_in_tabs(self, paths: list[str]) -> bool:
+    def open_files_in_tabs(self, paths: list[str], *, temporary=None) -> bool:
+        return self._allow_document_switch() and self._open_files_in_tabs(paths, temporary=temporary)
+
+    def _open_files_in_tabs(self, paths: list[str], *, temporary=None) -> bool:
         valid_paths = [os.path.abspath(p) for p in paths if p and (p.lower().endswith((".pdf", ".ofd")) or _is_image_path(p))]
         if not valid_paths:
             return False
@@ -5477,57 +6908,81 @@ class MainWindow(QMainWindow):
                 None,
             )
             if existing is not None:
-                self.activate_tab(existing.tab_id)
+                if not self._activate_tab(existing.tab_id):
+                    break
+                if self.store.has_external_change(path):
+                    tools = getattr(self, 'annotation_tools', None)
+                    if tools is not None and not tools.finish_text_box():
+                        break
+                    if self.ws.dirty:
+                        self.statusBar().showMessage(
+                            tr('磁盘文件已有变化；当前标签保留未保存修改。请先另存副本，再关闭并重新打开文件。'), 10000)
+                    else:
+                        pages = self._try_load(path, index, len(valid_paths), defer_safety=True)
+                        if pages is None:
+                            self._release_unused_docs()
+                            break
+                        page_index = min(self.ws.preview_index() or 0, len(pages) - 1)
+                        self.ws.open_replace(pages, path)
+                        self.refresh()
+                        self.go_to_page(page_index + 1)
+                        self.statusBar().showMessage(tr('已重新读取磁盘上的最新文件'), 5000)
+                if not self.store.is_temporary_source(path):
+                    self.reading_history.touch(path)
                 opened_any = True
                 continue
+            state = self.reading_history.find(path)
             pages = self._try_load(path, index, len(valid_paths), defer_safety=True)
             if pages is None:
                 self._release_unused_docs()
                 break
+            if temporary is not None:
+                self.store.own_temporary_source(pages[0], temporary)
             cur_tab = self._active_tab()
             if cur_tab is not None and not self.ws.pages and not self.ws.dirty and not self.ws.path:
                 self.ws.reset()
-                self._zoom_mode = "page"
+                self._reading_layout, self._zoom_mode = self._default_reading_view()
                 self.ws.open_replace(pages, path)
                 self.refresh()
                 opened_any = True
             else:
                 ws = Workspace()
-                self._register_workspace(ws)
                 ws.open_replace(pages, path)
-                new_tab = _DocumentTab(ws=ws)
-                self._tabs.append(new_tab)
-                self.activate_tab(new_tab.tab_id)
+                if not self._open_prepared_tab(ws, *self._default_reading_view()):
+                    break
                 opened_any = True
+            if temporary is None:
+                self.reading_history.touch(path)
+            if state is not None:
+                self._restore_reading_position(path, state)
         self._release_unused_docs()
         self._sync_tab_bar()
         return opened_any
 
     def _open_image_document(self, paths):
+        batches = self._load_file_batches(paths)
+        if batches is None:
+            return False
         incoming = []
-        for index, path in enumerate(paths, 1):
-            pages = self._try_load(path, index, len(paths))
-            if pages is None:
-                self._release_unused_docs()
-                return False
+        for path, pages in batches:
             reason = self.store.operation_reason(pages, 'modify')
             if reason:
-                self._warn_merge_readonly(path, pages, reason)
+                self._warn_merge_readonly(path, reason)
                 self._release_unused_docs()
                 return False
             incoming.extend(pages)
-        if self.ws.pages or self.ws.dirty or self.ws.path:
-            ws = Workspace()
-            self._register_workspace(ws)
-            tab = _DocumentTab(ws=ws)
-            self._tabs.append(tab)
-            self.activate_tab(tab.tab_id)
-        self._zoom_mode = 'page'
-        self.ws.insert_pages(incoming, at_index=0)
-        self.ws.select_index(0)
-        self.refresh()
-        self._sync_tab_bar()
-        self.statusBar().showMessage('图片已作为页面加入；可继续拖入 PDF 或图片，保存时另存 PDF。', 6500)
+        # Prepare the new document before switching. A pending text edit can
+        # veto activation, in which case the current workspace must stay intact.
+        ws = Workspace() if self.ws.pages or self.ws.dirty or self.ws.path else self.ws
+        ws.insert_pages(incoming, at_index=0)
+        ws.select_index(0)
+        layout, zoom = self._default_reading_view()
+        if ws is self.ws:
+            self._reading_layout, self._zoom_mode = layout, zoom
+            self.refresh()
+        elif not self._open_prepared_tab(ws, layout, zoom):
+            return False
+        self.statusBar().showMessage(tr('图片已作为页面加入；可继续拖入 PDF 或图片，保存时另存 PDF。'), 6500)
         return True
 
     def insert_dropped_files(
@@ -5537,6 +6992,7 @@ class MainWindow(QMainWindow):
         at_index: int | None = None,
         target_view: PageListView | None = None,
         open_empty_in_tabs: bool = True,
+        signed_merge: bool = False,
     ) -> bool:
         valid_paths = [os.path.abspath(p) for p in paths if p and (p.lower().endswith((".pdf", ".ofd")) or _is_image_path(p))]
         if not valid_paths:
@@ -5547,22 +7003,24 @@ class MainWindow(QMainWindow):
             return False
         base_pos = len(self.ws.pages) if at_index is None else max(0, min(at_index, len(self.ws.pages)))
         target_workspace,before=self.ws,tuple(self.ws.pages)
+        batches = self._load_file_batches(valid_paths)
+        if batches is None:
+            return False
+        if self.ws is not target_workspace or tuple(self.ws.pages)!=before:
+            self._release_unused_docs()
+            self.statusBar().showMessage(tr('工作区已改变，请重新选择插入位置。'),5000)
+            return False
+        if signed_merge and (self.store.has_signed_pages(before) or any(
+                self.store.has_signed_pages(pages) for _, pages in batches)):
+            return self._merge_file_batches(batches, include_current=True)
         incoming = []
-        for index, path in enumerate(valid_paths, start=1):
-            pages = self._try_load(path, index, len(valid_paths))
-            if pages is None:
-                self._release_unused_docs()
-                return False
+        for path, pages in batches:
             reason = self.store.operation_reason(pages, 'modify')
             if reason:
-                self._warn_merge_readonly(path, pages, reason)
+                self._warn_merge_readonly(path, reason)
                 self._release_unused_docs()
                 return False
             incoming.extend(pages)
-        if self.ws is not target_workspace or tuple(self.ws.pages)!=before:
-            self._release_unused_docs()
-            self.statusBar().showMessage('工作区已改变，请重新选择插入位置。',5000)
-            return False
         return self.insert_prepared_pages(incoming,at_index=base_pos,target_view=target_view)
 
     def insert_prepared_pages(self,incoming,*,at_index=None,target_view=None):
@@ -5580,30 +7038,49 @@ class MainWindow(QMainWindow):
             view = target_view or (self.arrange_view if self._in_arrange() else self.left_view)
             view.scrollTo(self.model.index(base_pos, 0))
             view._show_landing(base_pos)
-            self.statusBar().showMessage(f"已插入 {inserted_count} 页 · 可拖动调整顺序或 Ctrl+Z 撤销", 4000)
+            self.statusBar().showMessage(self.shortcut_manager.hint('edit.undo', tr('已插入 {p0} 页 · 可拖动调整顺序或撤销', p0=f'{inserted_count}')), 4000)
             return True
         return False
 
-    def paste_pages(self,checked=False,*,at_index=None,target_view=None):
+    def _handle_review_paste(self, obj, event):
+        tools = getattr(self, 'annotation_tools', None)
+        if (tools is None or not tools.isVisible() or not isinstance(obj, QWidget) or obj.window() is not self
+                or QApplication.activePopupWidget() or QApplication.activeModalWidget()
+                or not self.shortcut_manager.matches('edit.paste_pages', event)):
+            return False
+        from app.shortcuts import keep_native_text_input
+        if keep_native_text_input(event):
+            return False
+        event.accept()
+        if event.type() == QEvent.Type.KeyPress:
+            self.paste_pages(from_review=True)
+        return True
+
+    def paste_pages(self,checked=False,*,at_index=None,target_view=None,from_review=False):
         if self._saving or getattr(self,'_task_dialog',None) is not None:
-            self.statusBar().showMessage('请等待当前任务结束后再粘贴页面。',5000)
+            self.statusBar().showMessage(tr('请等待当前任务结束后再粘贴页面。'),5000)
             return False
-        if self.ws.pages and not self._allow_operation('modify'):
-            return False
-        if target_view is None:
-            focus=QApplication.focusWidget()
-            target_view=next((view for view in (self.left_view,self.arrange_view)
-                              if focus is view or focus is not None and view.isAncestorOf(focus)),None)
-            target_view=target_view or (self.arrange_view if self._in_arrange() else self.left_view)
-        if at_index is None:
-            at_index=target_view.paste_gap()
-            if at_index is None:
-                selected=self.ws.target_indices()
-                at_index=max(selected)+1 if selected else len(self.ws.pages)
-        count=len(self.ws.pages)
         try:
             from app.pageclipboard import PageToken, read_pages
-            paths,image=read_pages()
+            if from_review:
+                paths, image = read_pages()
+                if isinstance(image, QImage):
+                    return self.image_tools.paste_image(image, immediate=True)
+            if self.ws.pages and not self._allow_operation('modify'):
+                return False
+            if target_view is None:
+                focus=QApplication.focusWidget()
+                target_view=next((view for view in (self.left_view,self.arrange_view)
+                                  if focus is view or focus is not None and view.isAncestorOf(focus)),None)
+                target_view=target_view or (self.arrange_view if self._in_arrange() else self.left_view)
+            if at_index is None:
+                at_index=target_view.paste_gap()
+                if at_index is None:
+                    selected=self.ws.target_indices()
+                    at_index=max(selected)+1 if selected else len(self.ws.pages)
+            count=len(self.ws.pages)
+            if not from_review:
+                paths, image = read_pages()
             if isinstance(image,PageToken):
                 copied=getattr(self,'_page_copy',None)
                 if copied is None or copied.token!=image.token:
@@ -5618,25 +7095,39 @@ class MainWindow(QMainWindow):
             else:
                 self._page_copy=None
                 target_workspace,before=self.ws,tuple(self.ws.pages)
-                pages=run_operation(self,'粘贴图片为页面',lambda progress,cancel:
+                pages=run_operation(self,tr('粘贴图片为页面'),lambda progress,cancel:
                     self.store.load_clipboard_image(image,progress_callback=progress,cancel=cancel),cancellable=True)
                 if self.ws is not target_workspace or tuple(self.ws.pages)!=before:
                     self._release_unused_docs()
-                    self.statusBar().showMessage('工作区已改变，请重新选择粘贴位置。',5000)
+                    self.statusBar().showMessage(tr('工作区已改变，请重新选择粘贴位置。'),5000)
                     return False
                 inserted=self.insert_prepared_pages(pages,at_index=at_index,target_view=target_view)
             if inserted:
                 target_view.setFocus()
-                self.statusBar().showMessage(f'已粘贴 {len(self.ws.pages)-count} 页 · Ctrl+Z 可撤销，原文件保留。',6000)
+                self.statusBar().showMessage(self.shortcut_manager.hint('edit.undo', tr('已粘贴 {p0} 页 · 可撤销，原文件保留。', p0=f'{len(self.ws.pages) - count}')),6000)
             else:
                 self._release_unused_docs()
             return inserted
         except OperationCancelled:
-            self.statusBar().showMessage('粘贴已取消，页面未改变。',5000)
+            self.statusBar().showMessage(tr('粘贴已取消，页面未改变。'),5000)
         except (ValueError,PdfError,OSError) as exc:
             self.statusBar().showMessage(str(exc),6500)
         self._release_unused_docs()
         return False
+
+    def _invalidate_page_copy(self, *_):
+        self._page_copy = None
+        if not self._closing:
+            self._clipboard_cleanup_timer.start(0)
+
+    def _release_clipboard_sources(self):
+        if self._closing:
+            return
+        if (self._saving or self._confirming_leave or self._opening_paths
+                or getattr(self, '_task_dialog', None) or QApplication.activeModalWidget()):
+            self._clipboard_cleanup_timer.start(150)
+            return
+        self._release_unused_docs()
 
     def copy_pages(self,checked=False):
         rows=self.ws.target_indices()
@@ -5648,9 +7139,9 @@ class MainWindow(QMainWindow):
             for operation in ('copy','modify'):
                 self.store.require_operation(pages,operation)
             from app.pageclipboard import write_pages
-            self._page_copy=write_pages(pages)
+            self._page_copy=write_pages(pages,on_replaced=self._invalidate_page_copy)
             self._release_unused_docs()
-            self.statusBar().showMessage(f'已复制 {len(pages)} 页 · Ctrl+V 可粘贴到本文件或其他标签页',6500)
+            self.statusBar().showMessage(self.shortcut_manager.hint('edit.paste_pages', tr('已复制 {p0} 页 · 可粘贴到本文件或其他标签页', p0=f'{len(pages)}')),6500)
             return True
         except (ValueError,PdfError,OSError) as exc:
             self.statusBar().showMessage(str(exc),6500)
@@ -5676,7 +7167,7 @@ class MainWindow(QMainWindow):
         reason = (self.store.operation_reason(source_pages, "copy")
                   or self.store.operation_reason(source_pages, "modify"))
         if reason:
-            self._warn_merge_readonly(source_ws.path or "来源文档", source_pages, reason)
+            self._warn_merge_readonly(source_ws.path or tr('来源文档'), reason)
             return False
         incoming = Workspace._unique_pages(source_pages, source_pages)
         incoming_outline = (
@@ -5691,7 +7182,7 @@ class MainWindow(QMainWindow):
         view = target_view or (self.arrange_view if self._in_arrange() else self.left_view)
         view.scrollTo(self.model.index(base_pos, 0))
         view._show_landing(base_pos)
-        self.statusBar().showMessage(f"已复制 {len(incoming)} 页 · Ctrl+Z 可撤销", 4000)
+        self.statusBar().showMessage(self.shortcut_manager.hint('edit.undo', tr('已复制 {p0} 页 · 可撤销', p0=f'{len(incoming)}')), 4000)
         return True
 
     def drop_pages_onto_tab(self, target_tab_id: int, source_ws: Workspace, sources: list[int]) -> bool:
@@ -5702,14 +7193,82 @@ class MainWindow(QMainWindow):
             return False
         return self.insert_pages_from_workspace(source_ws, sources, at_index=len(self.ws.pages))
 
-    def append_files(self) -> None:
-        paths, _ = QFileDialog.getOpenFileNames(self, "合并 PDF / 图片", "",
-            "PDF / OFD / 图片 (*.pdf *.ofd *.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)")
+    def append_files(self, *, initial_paths=None) -> None:
+        paths = initial_paths
+        if paths is None:
+            paths, _ = QFileDialog.getOpenFileNames(self, tr('合并 PDF / 图片'), "",
+                tr('PDF / OFD / 图片 (*.pdf *.ofd *.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)'))
         if paths:
+            pdfs_only = all(path.lower().endswith('.pdf') for path in paths)
+            if not self.ws.pages and len(paths) > 1 and all(_is_image_path(path) for path in paths):
+                self.images_to_pdf(initial_paths=paths)
+                return
+            workspace, count = self.ws, len(self.ws.pages)
             if self.ws.pages or any(_is_image_path(path) for path in paths):
-                self.insert_dropped_files(paths)
+                self.insert_dropped_files(paths, signed_merge=pdfs_only)
+            elif pdfs_only and len(paths) > 1:
+                self._ingest(paths, replace=True, signed_merge=True)
             else:
                 self._ingest(paths, replace=False)
+            if pdfs_only and self.ws is workspace and len(self.ws.pages) > count and (count or len(paths) > 1):
+                self.stack.setCurrentIndex(1)
+
+    def order_by_file(self):
+        from app.mergeopenui import FileOrderDialog
+        if self._saving or getattr(self, '_task_dialog', None) or not self._allow_operation('modify'):
+            return
+        workspace = self.ws
+        before = tuple(workspace.pages)
+        groups = {}
+        for page in before:
+            groups.setdefault(page.source_id, []).append(page)
+        if len(groups) < 2:
+            return
+        dialog = FileOrderDialog(self, groups)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            order = dialog.order()
+        finally:
+            dialog.deleteLater()
+        if workspace is not self.ws or tuple(workspace.pages) != before:
+            self.statusBar().showMessage(tr('来源工作区已改变，请重新选择合并文件。'), 5000)
+            return
+        if len(order) != len(groups) or set(order) != groups.keys():
+            return
+        pages = [page for key in order for page in groups[key]]
+        if pages != workspace.pages:
+            workspace._push(pages, workspace.path, tr('按文件排序'))
+            workspace.select_index(0)
+            self.refresh()
+            self._sync_selection()
+            self.arrange_view.scrollToTop()
+
+    def merge_open_files(self):
+        from app.mergeopenui import merge_open_files
+        return merge_open_files(self)
+
+    def interleave_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, tr('选择两份 PDF'), '', 'PDF (*.pdf)')
+        if not paths:
+            return False
+        if len(paths) != 2:
+            QMessageBox.information(self, tr('交叉合并两个 PDF'), tr('交叉合并需要勾选两份 PDF。'))
+            return False
+        batches = self._load_file_batches(paths)
+        return batches is not None and self._merge_file_batches(batches, interleave=True)
+
+    def _merge_file_batches(self, batches, *, include_current=False, interleave=False):
+        from app.mergeopenui import merge_open_files
+        tabs = [self._active_tab()] if include_current and self.ws.pages else []
+        for path, pages in batches:
+            workspace = Workspace()
+            workspace.open_replace(pages, path)
+            tabs.append(_DocumentTab(ws=workspace))
+        try:
+            return merge_open_files(self, tabs=tabs, interleave=interleave)
+        finally:
+            self._release_unused_docs()
 
     def open_startup_files(self, paths: list[str], mode: str = "") -> None:
         try:
@@ -5726,17 +7285,27 @@ class MainWindow(QMainWindow):
 
     def open_shell_files(self, paths: list[str], mode: str) -> bool:
         if mode not in ("split", "merge"):
-            QMessageBox.warning(self, "无法打开右键入口", "无法识别此操作，请重新选择拆分或合并。")
+            QMessageBox.warning(self, tr('无法打开右键入口'), tr('无法识别此操作，请重新选择拆分或合并。'))
             return False
         paths = [os.path.abspath(path) for path in paths]
         invalid = [path for path in paths if not path.lower().endswith(".pdf") or not os.path.isfile(path)]
         if not paths or invalid or (mode == "split" and len(paths) != 1):
-            message = "请选择一个 PDF 进行拆分。" if mode == "split" else "请选择有效的 PDF 文件进行合并。"
+            message = tr('请选择一个 PDF 进行拆分。') if mode == "split" else tr('请选择有效的 PDF 文件进行合并。')
             if invalid:
-                message += "\n无法打开：" + "、".join(os.path.basename(path) for path in invalid[:4])
-            QMessageBox.warning(self, "无法打开右键入口", message)
+                message += tr('\n无法打开：') + "、".join(os.path.basename(path) for path in invalid[:4])
+            QMessageBox.warning(self, tr('无法打开右键入口'), message)
             return False
-        if not self._ingest(paths, replace=True):
+        if mode == 'merge' and len(paths) > 1:
+            if not self.confirm_leave():
+                return False
+            batches = self._load_file_batches(paths)
+            if batches is None:
+                return False
+            if any(self.store.has_signed_pages(pages) for _, pages in batches):
+                return self._merge_file_batches(batches)
+            if not self._replace_from_batches(batches):
+                return False
+        elif not self._ingest(paths, replace=True):
             return False
         if mode == "split":
             self._ensure_tools()
@@ -5744,14 +7313,14 @@ class MainWindow(QMainWindow):
             self.open_export_tool(1)
         else:
             self.stack.setCurrentIndex(1)
-            self.statusBar().showMessage(f"已载入 {len(paths)} 个 PDF，共 {len(self.ws.pages)} 页 · 检查顺序后保存", 8000)
+            self.statusBar().showMessage(tr('已载入 {p0} 个 PDF，共 {p1} 页 · 检查顺序后保存', p0=f'{len(paths)}', p1=f'{len(self.ws.pages)}'), 8000)
         return True
 
     def insert_files(self) -> None:
         if self.ws.pages and not self._allow_operation("modify"):
             return
-        paths, _ = QFileDialog.getOpenFileNames(self, "插入 PDF / 图片", "",
-            "PDF / OFD / 图片 (*.pdf *.ofd *.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)")
+        paths, _ = QFileDialog.getOpenFileNames(self, tr('插入 PDF / 图片'), "",
+            tr('PDF / OFD / 图片 (*.pdf *.ofd *.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)'))
         if not paths:
             return
         selected = self.ws.target_indices()
@@ -5765,11 +7334,70 @@ class MainWindow(QMainWindow):
         if self.insert_dropped_files(paths, at_index=base_pos):
             inserted_count = len(self.ws.pages) - before_count
             if has_selection:
-                self.statusBar().showMessage(f"已在第 {max(selected) + 1} 页后插入 {inserted_count} 页 · 可拖动排序，或在「页面工具」中匹配尺寸", 6500)
+                self.statusBar().showMessage(tr('已在第 {p0} 页后插入 {p1} 页 · 可拖动排序，或在「页面工具」中匹配尺寸', p0=f'{max(selected) + 1}', p1=f'{inserted_count}'), 6500)
             else:
-                self.statusBar().showMessage(f"已在末尾插入 {inserted_count} 页 · 可拖动调整顺序", 4000)
+                self.statusBar().showMessage(tr('已在末尾插入 {p0} 页 · 可拖动调整顺序', p0=f'{inserted_count}'), 4000)
 
-    def _ingest(self, paths: list[str], replace: bool) -> bool:
+    def _load_file_batches(self, paths):
+        batches = []
+        # Keep mixed selections in order. PDFs and OFDs may require UI prompts.
+        for images, group in groupby(paths, key=_is_image_path):
+            files = list(group)
+            if images and len(files) > 1:
+                loaded = self._load_image_batch(files)
+                if loaded is None:
+                    self._release_unused_docs()
+                    return None
+                batches.extend(loaded)
+                continue
+            for path in files:
+                pages = self._try_load(path, len(batches) + 1, len(paths))
+                if pages is None:
+                    self._release_unused_docs()
+                    return None
+                batches.append((os.path.abspath(path), pages))
+        return batches
+
+    def _load_image_batch(self, paths):
+        def load(progress, cancel):
+            loaded = []
+            for index, path in enumerate(paths):
+                check_cancel(cancel)
+                progress(index, len(paths), tr('正在打开 · {p0}', p0=os.path.basename(path)))
+                pages = self.store.load(path, cancel=cancel)
+                loaded.append((os.path.abspath(path), pages))
+            check_cancel(cancel)
+            progress(len(paths), len(paths), tr('导入图片'))
+            return loaded
+
+        try:
+            return run_operation(self, tr('导入图片'), load, cancellable=True)
+        except OperationCancelled:
+            self.statusBar().showMessage(tr('已取消打开，原文件未修改'), 5000)
+        except PdfError as exc:
+            QMessageBox.warning(self, tr('无法打开'), str(exc))
+        return None
+
+    def _replace_from_batches(self, batches):
+        if len(batches) > 1:
+            for path, pages in batches:
+                reason = self.store.operation_reason(pages, 'modify')
+                if reason:
+                    self._warn_merge_readonly(path, reason)
+                    self._release_unused_docs()
+                    return False
+        self.ws.reset()
+        self._reading_layout, self._zoom_mode = self._default_reading_view()
+        for path, pages in batches:
+            if len(batches) > 1:
+                self.ws.merge_pages(pages)
+            else:
+                self.ws.load_first_or_merge(pages, path)
+        self.refresh()
+        self._release_unused_docs()
+        return True
+
+    def _ingest(self, paths: list[str], replace: bool, *, signed_merge=False) -> bool:
         if not paths:
             return False
         if not replace and self.ws.pages and not self._allow_operation("modify"):
@@ -5777,28 +7405,12 @@ class MainWindow(QMainWindow):
         if replace:
             if not self.confirm_leave():
                 return False
-            batches: list[tuple[str, list]] = []
-            for index, path in enumerate(paths, start=1):
-                pages = self._try_load(path, index, len(paths))
-                if pages is None:
-                    self._release_unused_docs()
-                    return False
-                batches.append((os.path.abspath(path), pages))
-            if len(batches) > 1:
-                for path, pages in batches:
-                    reason = self.store.operation_reason(pages, "modify")
-                    if reason:
-                        self._warn_merge_readonly(path, pages, reason)
-                        self._release_unused_docs()
-                        return False
-            self.ws.reset()
-            self._zoom_mode = 'page'
-            for path, pages in batches:
-                self.ws.load_first_or_merge(pages, path)
-            self.refresh()
-            # 关闭旧文档时按文档加锁，最多等这一次渲染跑完，而不是整个线程池排空。
-            self._release_unused_docs()
-            return True
+            batches = self._load_file_batches(paths)
+            if batches is None:
+                return False
+            if signed_merge and len(batches) > 1 and any(self.store.has_signed_pages(pages) for _, pages in batches):
+                return self._merge_file_batches(batches)
+            return self._replace_from_batches(batches)
         loaded = True
         for index, path in enumerate(paths, start=1):
             if not self._load_one(path, index, len(paths)):
@@ -5812,9 +7424,9 @@ class MainWindow(QMainWindow):
         is_ofd = path.lower().endswith('.ofd')
         is_image = _is_image_path(path)
         # 多选打开时把批次信息放进标题，否则用户不知道进度条管的是第几个文件。
-        title = "导入图片" if is_image else ("打开 OFD" if is_ofd else "打开 PDF")
+        title = tr('导入图片') if is_image else (tr('打开 OFD') if is_ofd else tr('打开 PDF'))
         if total > 1:
-            title += f" · 文件 {index} / {total}"
+            title += tr(' · 文件 {p0} / {p1}', p0=f'{index}', p1=f'{total}')
         while True:
             try:
                 if is_ofd or is_image:
@@ -5822,18 +7434,18 @@ class MainWindow(QMainWindow):
                         self.store.load(path, progress_callback=progress, cancel=cancel), cancellable=True)
                     warnings = self.store._source(pages[0].source_id).import_warnings
                     if warnings:
-                        QMessageBox.information(self, 'OFD 转换提示', '\n'.join(warnings))
+                        QMessageBox.information(self, tr('OFD 转换提示'), '\n'.join(warnings))
                     return pages
                 return run_operation(self, title, lambda progress:
                     self.store.load(path, password, progress_callback=progress, defer_safety=defer_safety))
             except OperationCancelled:
-                self.statusBar().showMessage('已取消打开，原文件未修改', 5000)
+                self.statusBar().showMessage(tr('已取消打开，原文件未修改'), 5000)
                 return None
             except NeedPassword:
                 text, ok = QInputDialog.getText(
                     self,
-                    "加密 PDF",
-                    f"{os.path.basename(path)} 需要密码",
+                    tr('加密 PDF'),
+                    tr('{p0} 需要密码', p0=f'{os.path.basename(path)}'),
                     QLineEdit.EchoMode.Password,
                 )
                 if not ok:
@@ -5841,10 +7453,10 @@ class MainWindow(QMainWindow):
                 password = text
             except PdfError as exc:
                 if "密码不正确" in str(exc):
-                    QMessageBox.warning(self, "无法打开", str(exc))
+                    QMessageBox.warning(self, tr('无法打开'), str(exc))
                     password = None
                     continue
-                QMessageBox.warning(self, "无法打开", str(exc))
+                QMessageBox.warning(self, tr('无法打开'), str(exc))
                 return None
 
     def _load_one(self, path: str, index: int = 1, total: int = 1, insert_at: int | None = None) -> list | None:
@@ -5855,12 +7467,12 @@ class MainWindow(QMainWindow):
             return None
         reason = self.store.operation_reason(pages, "modify") if self.ws.pages else ""
         if reason:
-            self._warn_merge_readonly(path, pages, reason)
+            self._warn_merge_readonly(path, reason)
             self._release_unused_docs()
             return None
         incoming_outline = self.store.outline_entries(pages, group_sources=True) if self.ws.outline is not None else None
         if not self.ws.pages:
-            self._zoom_mode = 'page'
+            self._reading_layout, self._zoom_mode = self._default_reading_view()
             if _is_image_path(path):
                 self.ws.insert_pages(pages, at_index=0)
             else:
@@ -5871,11 +7483,9 @@ class MainWindow(QMainWindow):
             self.ws.load_first_or_merge(pages, os.path.abspath(path), outline=incoming_outline)
         return pages
 
-    def _warn_merge_readonly(self, path, pages, reason) -> None:
-        message = f"{os.path.basename(path)}\n{reason}\n\n请单独打开阅读。"
-        if not self.store.operation_reason(pages, "editable_copy"):
-            message += "符合条件时，可在单独打开后制作可编辑副本，再合并副本。"
-        QMessageBox.warning(self, "不能合并只读文档", message)
+    def _warn_merge_readonly(self, path, reason) -> None:
+        message = tr('{p0}\n{p1}\n\n请单独打开阅读。', p0=f'{os.path.basename(path)}', p1=f'{reason}')
+        QMessageBox.warning(self, tr('不能合并只读文档'), message)
 
     def _release_unused_docs(self) -> None:
         self._reading_cache.retain(self._live_render_keys())
@@ -5887,7 +7497,7 @@ class MainWindow(QMainWindow):
             keep |= tab.ws.live_sources()
         if set(self.store._sources) <= keep:
             return
-        run_operation(self, "整理工作区", lambda progress: self.store.close_except(keep))
+        run_operation(self, tr('整理工作区'), lambda progress: self.store.close_except(keep))
 
     def _finish_document_checks(self, pages):
         if any(self.store._source(ref.source_id).safety.signature == 'pending' for ref in pages):
@@ -5895,8 +7505,8 @@ class MainWindow(QMainWindow):
             def finish_checks(progress):
                 for ref in refs:
                     while not self.store.prepare_safety_step(ref):
-                        progress(0, 0, '正在检查原文件保护信息')
-            run_operation(self, '准备编辑功能', finish_checks)
+                        progress(0, 0, tr('正在检查原文件保护信息'))
+            run_operation(self, tr('准备编辑功能'), finish_checks)
             self._sync_controls()
 
     def _allow_operation(self, operation: str) -> bool:
@@ -5904,12 +7514,12 @@ class MainWindow(QMainWindow):
             self._finish_document_checks(self.ws.pages)
         reason = self.store.operation_reason(self.ws.pages, operation)
         if reason:
-            QMessageBox.information(self, "文件保护", reason)
+            QMessageBox.information(self, tr('文件保护'), reason)
             return False
         return True
 
     def _write_pdf(self, pages, path, title, *, register_result=False, groups=None, dests=None,
-                   options=None, cancellable=True):
+                   options=None, cancellable=True, allow_tag_overwrite=False):
         options = options or WriteOptions()
         if options.outline is None and self.ws.outline is not None:
             options = replace(options, outline=self.ws.outline)
@@ -5927,10 +7537,23 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(str(exc), 8000)
                 return None
             except WriteNeedsConfirmation as exc:
-                if exc.kind == "encryption":
+                if exc.kind == 'accessibility' and groups is None:
+                    from app.savesettings import confirm_tag_loss
+                    source_target = self.store.is_source_destination(path)
+                    choice = confirm_tag_loss(self, path, source_target and allow_tag_overwrite)
+                    if choice == 'cancel':
+                        return None
+                    options = replace(options, allow_tag_loss=True)
+                    if source_target and choice != 'overwrite':
+                        from app.exportdialogs import new_pdf_path
+                        path = new_pdf_path(self, self.store, tr('另存副本'), os.path.splitext(path)[0] + tr('_副本.pdf'))
+                        if not path:
+                            return None
+                    continue
+                elif exc.kind == "encryption":
                     from app.exportdialogs import EncryptionDialog
                     dialog = EncryptionDialog(self, allow_plain=True)
-                    dialog.setWindowTitle("原加密不能沿用 · 请选择输出保护")
+                    dialog.setWindowTitle(tr('原加密不能沿用 · 请选择输出保护'))
                     if dialog.exec() != QDialog.DialogCode.Accepted:
                         return None
                     setting = dialog.setting
@@ -5938,9 +7561,9 @@ class MainWindow(QMainWindow):
                     dialog.deleteLater()
                     options = replace(options, preserve_encryption=False, encryption=setting)
                 else:
-                    box = QMessageBox(QMessageBox.Icon.Warning, "另存副本前确认", str(exc), parent=self)
-                    proceed = box.addButton("确认并另存副本", QMessageBox.ButtonRole.AcceptRole)
-                    cancel_button = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+                    box = QMessageBox(QMessageBox.Icon.Warning, tr('另存副本前确认'), str(exc), parent=self)
+                    proceed = box.addButton(tr('确认并另存副本'), QMessageBox.ButtonRole.AcceptRole)
+                    cancel_button = box.addButton(tr('取消'), QMessageBox.ButtonRole.RejectRole)
                     box.setDefaultButton(cancel_button)
                     box.exec()
                     if box.clickedButton() is not proceed:
@@ -5948,7 +7571,7 @@ class MainWindow(QMainWindow):
                     options = replace(options, allow_structure_loss=True)
                 if groups is None and self.store.is_source_destination(path):
                     from app.exportdialogs import new_pdf_path
-                    path = new_pdf_path(self, self.store, "另存副本", os.path.splitext(path)[0] + "_副本.pdf")
+                    path = new_pdf_path(self, self.store, tr('另存副本'), os.path.splitext(path)[0] + tr('_副本.pdf'))
                     if not path:
                         return None
 
@@ -5959,7 +7582,7 @@ class MainWindow(QMainWindow):
         try:
             dialog = CompressionDialog(self)
         except OSError as exc:
-            QMessageBox.warning(self, '无法创建压缩缓存', str(exc))
+            QMessageBox.warning(self, tr('无法创建压缩缓存'), str(exc))
             return
         dialog.exec()
         dialog.deleteLater()
@@ -5982,83 +7605,122 @@ class MainWindow(QMainWindow):
         if self.ws.path and self.ws.path.lower().endswith('.ofd') and not self.save(True):
             return
         if self.ws.dirty or not self.ws.path:
-            QMessageBox.information(self, '先保存当前文档', '请先保存或另存当前 PDF，再导出文字。')
+            QMessageBox.information(self, tr('先保存当前文档'), tr('请先保存或另存当前 PDF，再导出文字。'))
             return
         from app.documentlayout import pdf_to_text
-        path, _ = QFileDialog.getSaveFileName(self, '导出 TXT', export_path(os.path.splitext(self.ws.path)[0]+'.txt'),
-                                             '文本文件 (*.txt)', options=QFileDialog.Option.DontConfirmOverwrite)
+        path, _ = QFileDialog.getSaveFileName(self, tr('导出 TXT'), export_path(os.path.splitext(self.ws.path)[0]+'.txt'),
+                                             tr('文本文件 (*.txt)'), options=QFileDialog.Option.DontConfirmOverwrite)
         if not path:
             return
         if not path.lower().endswith('.txt'):
             path += '.txt'
         try:
-            result = run_operation(self, '导出文字', lambda progress,cancel:
+            result = run_operation(self, tr('导出文字'), lambda progress,cancel:
                 pdf_to_text(self.ws.path,path,progress,cancel), cancellable=True)
-            self.statusBar().showMessage(f'文字已导出：{result}', 6000)
+            summary = tr('文字已导出：{p0}', p0=result)
+            self.statusBar().showMessage(summary, 6000)
+            self._show_export_success(str(Path(result).parent), path=result)
         except OperationCancelled:
-            self.statusBar().showMessage('文字导出已取消。', 4000)
+            self._clear_export_notice()
+            self.statusBar().showMessage(tr('文字导出已取消。'), 4000)
         except (ValueError, OSError) as exc:
-            QMessageBox.warning(self, '文字未导出', str(exc))
+            self._clear_export_notice()
+            QMessageBox.warning(self, tr('文字未导出'), str(exc))
 
-    def images_to_pdf(self):
+    def images_to_pdf(self, *, initial_paths=None):
         from app.exportdialogs import ImageImportDialog, new_pdf_path
         from app.imaging import images_to_pdf
         dialog = ImageImportDialog(self)
+        if initial_paths:
+            dialog.add_paths(initial_paths)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             dialog.deleteLater()
             return
         paths = dialog.paths()
         dialog.deleteLater()
-        path = new_pdf_path(self, self.store, "图片另存为 PDF", "图片合并.pdf")
+        path = new_pdf_path(self, self.store, tr('图片另存为 PDF'), tr('图片合并.pdf'))
         if not path:
             return
         try:
-            result = run_operation(self, "图片转 PDF", lambda progress, cancel:
+            result = run_operation(self, tr('图片转 PDF'), lambda progress, cancel:
                 images_to_pdf(paths, path, self.store, progress, cancel), cancellable=True)
-            QMessageBox.information(self, "已完成", f"已完整导出 1 个 PDF：\n{result.path}")
+            folder = str(Path(result.path).parent)
+            if result.warnings:
+                self._show_export_details(tr('文件已写出'), tr('已完整导出 1 个 PDF：\n{p0}', p0=result.path),
+                                          folder, details=result.warnings)
+            else:
+                self._show_export_success(folder, path=result.path)
         except OperationCancelled:
-            QMessageBox.information(self, "已取消", "已取消，完成 0 个导出文件，原件保留。")
+            self._clear_export_notice()
+            QMessageBox.information(self, tr('已取消'), tr('已取消，完成 0 个导出文件，原件保留。'))
         except (PdfError, OSError) as exc:
-            QMessageBox.warning(self, "图片转换未完成", str(exc))
+            self._clear_export_notice()
+            QMessageBox.warning(self, tr('图片转换未完成'), str(exc))
 
     def compress_image_file(self):
         from app.imagequick import ImageQuickDialog
         from app.imaging import IMAGE_FILTER
-        path, _ = QFileDialog.getOpenFileName(self, '选择要压缩的图片', '', IMAGE_FILTER)
+        path, _ = QFileDialog.getOpenFileName(self, tr('选择要压缩的图片'), '', IMAGE_FILTER)
         if path:
             dialog = ImageQuickDialog([path], 'compress', self)
             dialog.exec()
             dialog.deleteLater()
 
     def pdf_to_images(self):
-        if not self._allow_operation("copy") or not self.ws.pages:
+        if not self.ws.pages or getattr(self, "_task_dialog", None) or not self._allow_operation("copy"):
+            return
+        tools = getattr(self, "annotation_tools", None)
+        if tools is not None and not tools.finish_text_box():
             return
         from app.exportdialogs import ImageExportDialog
-        from app.imaging import pdf_to_images
-        dialog = ImageExportDialog(len(self.ws.pages), self.ws.preview_index() or 0,
-                                   sorted(self.ws.selected), self)
+        from app.imaging import pdf_to_images, pdf_to_long_image
+        store, pages = self.store, tuple(self.ws.pages)
+        prefix = Path(self.ws.path or tr('文档.pdf')).stem
+        dialog = ImageExportDialog(store, pages, self.ws.preview_index() or 0, sorted(self.ws.selected), self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             dialog.deleteLater()
             return
-        indices = dialog.indices()
-        fmt = "png" if dialog.format.currentIndex() == 0 else "jpeg"
-        dpi = 150 if dialog.dpi.currentIndex() == 0 else 300
+        indices = tuple(dialog.indices())
+        selected = tuple(pages[i] for i in indices)
+        export = pdf_to_long_image if dialog.mode.currentData() else pdf_to_images
+        fmt, dpi = dialog.format.currentData(), dialog.dpi.currentData()
         overwrite = dialog.overwrite.isChecked()
         dialog.deleteLater()
-        folder = QFileDialog.getExistingDirectory(self, "选择图片输出文件夹", str(output_directory() or ''))
+        folder = QFileDialog.getExistingDirectory(self, tr('选择图片输出文件夹'), str(output_directory() or ''))
         if not folder:
             return
-        prefix = Path(self.ws.path or "文档.pdf").stem
         try:
-            done, skipped, failed, cancelled = run_operation(self, "PDF 转图片", lambda progress, cancel:
-                pdf_to_images(self.store, [self.ws.pages[i] for i in indices], indices, folder, prefix,
-                              fmt, dpi, overwrite, progress, cancel), cancellable=True)
-            box = QMessageBox(QMessageBox.Icon.Information, "已取消" if cancelled else "导出结束",
-                f"已完整输出 {len(done)} 张图片，跳过 {len(skipped)} 张，失败 {len(failed)} 张。\n{folder}", parent=self)
-            box.setDetailedText("\n".join([*("成功：" + p for p in done), *("跳过：" + p for p in skipped), *failed]))
+            done, renamed, failed, cancelled = run_operation(self, tr('PDF 转图片'), lambda progress, cancel:
+                export(store, selected, indices, folder, prefix, fmt, dpi, overwrite, progress, cancel), cancellable=True)
+            summary = tr('已完整输出 {p0} 张图片，其中自动改名 {p1} 张，失败 {p2} 张。\n{p3}',
+                         p0=len(done), p1=len(renamed), p2=len(failed), p3=done[0] if len(done) == 1 else folder)
+            if done and not (failed or cancelled):
+                if renamed:
+                    self.statusBar().showMessage(summary.splitlines()[0], 6000)
+                    renamed_files = '\n'.join(Path(path).name for path in renamed)
+                    self._show_export_success(folder, detail=f'{summary}\n{renamed_files}', path=done[0] if len(done) == 1 else '')
+                else:
+                    self._show_export_success(folder, path=done[0] if len(done) == 1 else '')
+                return
+            self._clear_export_notice()
+            title = tr('已取消') if cancelled else tr('导出结束')
+            box = QMessageBox(QMessageBox.Icon.Information, title, summary, QMessageBox.StandardButton.Ok, self)
+            if failed:
+                box.setInformativeText(failed[0])
+            details = list(failed)
+            if len(done) > 1:
+                details.extend(Path(path).name for path in renamed)
+            if details:
+                box.setDetailedText('\n'.join(details))
+            folder_button = None
+            if done:
+                folder_button = box.addButton(tr('打开文件夹'), QMessageBox.ButtonRole.ActionRole)
             box.exec()
-        except PdfError as exc:
-            QMessageBox.warning(self, "导出未完成", str(exc))
+            if folder_button is not None and box.clickedButton() is folder_button:
+                self._open_output_folder(folder)
+        except (PdfError, OSError) as exc:
+            self._clear_export_notice()
+            QMessageBox.warning(self, tr('导出未完成'), str(exc))
 
     def encrypt_copy(self):
         if not self._allow_operation("modify") or not self.ws.pages:
@@ -6071,101 +7733,117 @@ class MainWindow(QMainWindow):
         setting = dialog.setting
         dialog.setting = None
         dialog.deleteLater()
-        path = new_pdf_path(self, self.store, "加密另存", Path(self.ws.path or "文档.pdf").stem + "_加密.pdf")
+        path = new_pdf_path(self, self.store, tr('加密另存'), Path(self.ws.path or tr('文档.pdf')).stem + tr('_加密.pdf'))
         if not path:
             return
         try:
-            result = self._write_pdf(list(self.ws.pages), path, "加密另存", cancellable=True,
+            result = self._write_pdf(list(self.ws.pages), path, tr('加密另存'), cancellable=True,
                                      options=WriteOptions(preserve_encryption=False, encryption=setting))
             if result is not None:
-                QMessageBox.information(self, "加密另存完成", f"已使用 {setting.label} 加密，原件保留：\n{result.path}")
+                QMessageBox.information(self, tr('加密另存完成'), tr('已使用 {p0} 加密，原件保留：\n{p1}', p0=f'{setting.label}', p1=f'{result.path}'))
                 self._show_write_notes((result,))
         except OperationCancelled:
-            QMessageBox.information(self, "已取消", "已取消，完成 0 个输出文件。")
+            QMessageBox.information(self, tr('已取消'), tr('已取消，完成 0 个输出文件。'))
         except PdfError as exc:
-            QMessageBox.warning(self, "加密未完成", str(exc))
+            QMessageBox.warning(self, tr('加密未完成'), str(exc))
 
     def decrypt_copy(self):
         if not self.ws.pages:
             return
         sources = [self.store._source(sid) for sid in dict.fromkeys(ref.source_id for ref in self.ws.pages)]
         if not any(source.safety.encrypted for source in sources):
-            QMessageBox.information(self, "无需解密", "当前文档未加密。")
+            QMessageBox.information(self, tr('无需解密'), tr('当前文档未加密。'))
             return
         for source in sources:
-            if source.safety.signature != "none":
-                QMessageBox.information(self, "文件保护", source.safety.read_only_reason)
+            if source.safety.signature in ('pending', 'unknown'):
+                QMessageBox.information(self, tr('文件保护'), source.safety.read_only_reason)
                 return
         for sid in dict.fromkeys(ref.source_id for ref in self.ws.pages):
             source = self.store._source(sid)
             while source.safety.needs_owner_for_decryption:
-                password, ok = QInputDialog.getText(self, "解密需要管理密码",
-                    f"{Path(source.path).name} 限制了文档权限，请输入管理密码：", QLineEdit.EchoMode.Password)
+                password, ok = QInputDialog.getText(self, tr('解密需要管理密码'),
+                    tr('{p0} 限制了文档权限，请输入管理密码：', p0=f'{Path(source.path).name}'), QLineEdit.EchoMode.Password)
                 if not ok:
                     return
                 try:
-                    run_operation(self, "验证管理密码", lambda progress:
+                    run_operation(self, tr('验证管理密码'), lambda progress:
                                   self.store.authenticate_owner(sid, password))
                 except PdfError as exc:
-                    QMessageBox.warning(self, "密码验证未通过", str(exc))
+                    QMessageBox.warning(self, tr('密码验证未通过'), str(exc))
                 finally:
                     password = None
                 self.refresh()
         if not self._allow_operation("decrypt"):
             return
         from app.exportdialogs import new_pdf_path
-        path = new_pdf_path(self, self.store, "解密另存", Path(self.ws.path or "文档.pdf").stem + "_解密.pdf")
+        path = new_pdf_path(self, self.store, tr('解密另存'), Path(self.ws.path or tr('文档.pdf')).stem + tr('_解密.pdf'))
         if not path:
             return
         try:
-            result = self._write_pdf(list(self.ws.pages), path, "解密另存", cancellable=True,
+            result = self._write_pdf(list(self.ws.pages), path, tr('解密另存'), cancellable=True,
                                      options=WriteOptions(preserve_encryption=False, operation="decrypt"))
             if result is not None:
-                QMessageBox.information(self, "解密另存完成", f"已保存无需密码的 PDF 副本，原加密文件保留：\n{result.path}")
+                QMessageBox.information(self, tr('解密另存完成'), tr('已保存无需密码的 PDF 副本，原加密文件保留：\n{p0}', p0=f'{result.path}'))
                 self._show_write_notes((result,))
         except OperationCancelled:
-            QMessageBox.information(self, "已取消", "已取消解密，原加密文件保留。")
+            QMessageBox.information(self, tr('已取消'), tr('已取消解密，原加密文件保留。'))
         except PdfError as exc:
-            QMessageBox.warning(self, "解密未完成", str(exc))
+            QMessageBox.warning(self, tr('解密未完成'), str(exc))
 
     def show_signature_info(self):
         from app.signatureui import open_signature_info
         open_signature_info(self)
 
     def editable_copy(self):
+        if not self.ws.pages or self._saving or getattr(self, '_task_dialog', None) is not None:
+            return False
+        self._finish_document_checks(self.ws.pages)
         if any(self.store._source(ref.source_id).safety.signature == 'unknown' for ref in self.ws.pages):
             self.rasterize_document(recovery=True)
-            return
-        if not self._allow_operation("editable_copy") or not self.ws.pages:
-            return
-        if not self.confirm_leave():
-            return
-        if QMessageBox.warning(self, "制作可编辑副本", "副本将冻结签名外观并移除签名验证结构。\n"
-                "原数字签名效力不会保留；其他表单仍可填写。原件不会覆盖。",
-                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Ok:
-            return
-        from app.exportdialogs import new_pdf_path
-        path = new_pdf_path(self, self.store, "另存可编辑副本", Path(self.ws.path or "文档.pdf").stem + "_可编辑副本.pdf")
-        if not path:
-            return
+            return False
+        if not self._allow_operation('editable_copy'):
+            return False
+        self._saving = True
         try:
-            result = self._write_pdf(list(self.ws.pages), path, "制作可编辑副本", register_result=True,
-                options=WriteOptions(operation="editable_copy", editable_copy=True), cancellable=True)
+            box = QMessageBox(QMessageBox.Icon.Information, tr('编辑副本'),
+                              tr('原件保留。副本保留签章外观，不含原数字签名。'),
+                              parent=self)
+            edit = box.addButton(tr('编辑副本'), QMessageBox.ButtonRole.AcceptRole)
+            cancel = box.addButton(tr('取消'), QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(edit)
+            box.setEscapeButton(cancel)
+            box.exec()
+            proceed = box.clickedButton() is edit
+            box.deleteLater()
+            if not proceed:
+                return False
+            from app.exportdialogs import new_pdf_path
+            suggested = Path(self.ws.path or tr('文档.pdf')).stem + tr('_可编辑副本.pdf')
+            path = new_pdf_path(self, self.store, tr('另存可编辑副本'), suggested)
+            if not path:
+                return False
+            index = self.ws.preview_index()
+            result = self._write_pdf(list(self.ws.pages), path, tr('制作可编辑副本'),
+                                     options=WriteOptions(operation='editable_copy'))
             if result is None:
-                return
+                return False
             try:
-                self.ws.reset()
-                self.ws.load_first_or_merge(list(result.pages), result.path)
-                self.refresh()
-                self._release_unused_docs()
-                self._show_write_notes((result,))
+                if self._open_files_in_tabs([result.path]):
+                    self.ws.last_saved_path = result.path
+                    if index is not None:
+                        self.go_to_page(index + 1)
+                    self.statusBar().showMessage(tr('已保存到 {p0}', p0=result.path), 7000)
+                    return True
             except Exception:
-                QMessageBox.warning(self, "副本已保存", f"副本已保存到：\n{result.path}\n界面更新未完成，请重新打开。")
+                pass
+            self.statusBar().showMessage(tr('已保存到 {p0}', p0=result.path), 7000)
         except OperationCancelled:
-            QMessageBox.information(self, "已取消", "已取消，完成 0 个输出文件。")
+            self.statusBar().showMessage(tr('已取消，完成 0 个输出文件。'), 5000)
         except PdfError as exc:
-            QMessageBox.warning(self, "副本未完成", str(exc))
+            QMessageBox.warning(self, tr('副本未完成'), str(exc))
+        finally:
+            self._saving = False
+        return False
 
     def open_word_converter(self, *, direction="word_to_pdf"):
         from app.wordui import WordConverterWindow
@@ -6200,25 +7878,42 @@ class MainWindow(QMainWindow):
         from app.rasterui import open_raster
         open_raster(self, recovery=recovery)
 
-    def show_outline(self, index):
+    def show_sidebar(self, index):
         if index == 1:
             if not hasattr(self, "outline_panel"):
                 from app.editingui import OutlinePanel
                 self.outline_panel = OutlinePanel(self)
                 self.sidebar_stack.addWidget(self.outline_panel)
+                from app.shortcuts import bind_outline
+                bind_outline(self)
+            self.sidebar_stack.setCurrentWidget(self.outline_panel)
             self.outline_panel.refresh()
-        self.sidebar_stack.setCurrentIndex(index)
-        if index == 1:
             self.outline_panel.sync_position(force=True)
+        elif index == 2:
+            if not hasattr(self, 'attachments_panel'):
+                from app.attachmentui import AttachmentPanel
+                self.attachments_panel = AttachmentPanel(self)
+                self.sidebar_stack.addWidget(self.attachments_panel)
+            self.sidebar_stack.setCurrentWidget(self.attachments_panel)
+            self.attachments_panel.refresh()
         else:
+            self.sidebar_stack.setCurrentWidget(self.left_view)
             self._thumb_timer.start(0)
 
     def open_outline(self):
         self.stack.setCurrentIndex(0)
         self.act_pages.setChecked(True)
         self.sidebar_mode.setCurrentIndex(1)
-        self.show_outline(1)
+        self.show_sidebar(1)
         self.immersive.reveal(keyboard=True)
+
+    def open_attachments(self):
+        self.stack.setCurrentIndex(0)
+        self.act_pages.setChecked(True)
+        self.sidebar_mode.setCurrentIndex(2)
+        self.show_sidebar(2)
+        self.immersive.reveal(keyboard=True)
+        self.attachments_panel.tree.setFocus()
 
     def _ensure_annotation_tools(self):
         if not hasattr(self, "annotation_tools"):
@@ -6238,7 +7933,7 @@ class MainWindow(QMainWindow):
 
     def open_annotation_tools(self):
         if not self.ws.pages:
-            QMessageBox.information(self, "请先打开 PDF", "打开 PDF 后即可高亮、备注、绘图或修正文字。")
+            QMessageBox.information(self, tr('请先打开 PDF'), tr('打开 PDF 后即可高亮、备注、绘图或修正文字。'))
             return
         self.stack.setCurrentIndex(0)
         tools = self._ensure_annotation_tools()
@@ -6249,11 +7944,80 @@ class MainWindow(QMainWindow):
     def _show_write_notes(self, results):
         warnings = list(dict.fromkeys(note for result in results for note in result.warnings))
         if warnings:
-            box = QMessageBox(QMessageBox.Icon.Information, "文件已写出", "保存完成，请留意以下信息：\n" +
+            box = QMessageBox(QMessageBox.Icon.Information, tr('文件已写出'), tr('保存完成，请留意以下信息：\n') +
                               "\n".join(warnings[:5]), parent=self)
             if len(warnings) > 5:
                 box.setDetailedText("\n".join(warnings))
             box.exec()
+
+    def _build_export_notice(self) -> QFrame:
+        notice = QFrame(self.statusBar())
+        notice.setObjectName('exportNotice')
+        notice.setFixedHeight(26)
+        row = QHBoxLayout(notice)
+        row.setContentsMargins(8, 0, 3, 0)
+        row.setSpacing(4)
+        self._export_check = QLabel()
+        self._export_check.setPixmap(toolbar_icon('check', 'success', 15).pixmap(15))
+        row.addWidget(self._export_check)
+        self._export_label = QLabel(tr('已导出'))
+        row.addWidget(self._export_label)
+        self._open_export = QPushButton(tr('打开文件'))
+        self._open_export.setObjectName('openExport')
+        self._open_export.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._open_export.setFixedHeight(24)
+        self._open_export.clicked.connect(self._open_exported_file)
+        row.addWidget(self._open_export)
+        open_folder = QPushButton(tr('打开文件夹'))
+        open_folder.setObjectName('exportOpenFolder')
+        open_folder.setFixedHeight(24)
+        open_folder.setCursor(Qt.CursorShape.PointingHandCursor)
+        open_folder.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        open_folder.clicked.connect(lambda: self._open_output_folder(self._export_folder))
+        row.addWidget(open_folder)
+        dismiss = QToolButton()
+        dismiss.setObjectName('exportCloseNotice')
+        dismiss.setIcon(toolbar_icon('win-close', 'muted', 13))
+        dismiss.setIconSize(QSize(13, 13))
+        dismiss.setFixedSize(24, 24)
+        dismiss.setCursor(Qt.CursorShape.PointingHandCursor)
+        dismiss.setAccessibleName(tr('关闭'))
+        dismiss.setToolTip(tr('关闭'))
+        dismiss.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        dismiss.clicked.connect(self._clear_export_notice)
+        row.addWidget(dismiss)
+        notice.hide()
+        return notice
+
+    def _open_exported_file(self):
+        from PyQt6.QtCore import QUrl
+        from PyQt6.QtGui import QDesktopServices
+        path = self._export_path
+        if path.lower().endswith('.pdf'):
+            self.open_files_in_tabs([path])
+        elif path and not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
+            self._open_output_folder(self._export_folder)
+
+    def _show_export_success(self, folder: str, *, detail: str = '', path='') -> None:
+        self._export_folder = folder
+        self._export_path = str(path)
+        self._open_export.setVisible(bool(path))
+        self._open_export.setToolTip(str(path))
+        self._export_label.setToolTip(detail)
+        self._export_notice.show()
+
+    def _clear_export_notice(self) -> None:
+        self._export_notice.hide()
+
+    def _show_export_details(self, title, summary, folder, *, details=()):
+        self._clear_export_notice()
+        box = QMessageBox(QMessageBox.Icon.Information, title, summary, QMessageBox.StandardButton.Ok, self)
+        if details:
+            box.setDetailedText('\n'.join(details))
+        button = box.addButton(tr('打开文件夹'), QMessageBox.ButtonRole.ActionRole)
+        box.exec()
+        if box.clickedButton() is button:
+            self._open_output_folder(folder)
 
     def _open_output_folder(self, folder: str) -> None:
         from PyQt6.QtCore import QUrl
@@ -6261,60 +8025,116 @@ class MainWindow(QMainWindow):
 
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.abspath(folder))):
             saved = self.statusBar().currentMessage()
-            self.statusBar().showMessage(f"{saved}\n无法自动打开文件夹：{folder}", 10000)
+            self.statusBar().showMessage(tr('{p0}\n无法自动打开文件夹：{p1}', p0=f'{saved}', p1=f'{folder}'), 10000)
 
-    def save(self, save_as: bool = False) -> bool:
+    def configure_save_settings(self):
+        self.open_settings('saving')
+
+    def save(self, save_as: bool = False, *, require_copy: bool = False) -> bool:
         # 保存与错误提示都会运行事件循环，期间的重复保存或关闭请求不能再次进入。
         if self._saving or getattr(self, "_task_dialog", None) is not None:
             return False
+        if hasattr(self, 'outline_panel'):
+            self.outline_panel.finish_name_edit()
         self._saving = True
         try:
-            return self._save_document(save_as)
+            return self._save_document(save_as, require_copy=require_copy)
         finally:
             self._saving = False
 
-    def _save_document(self, save_as: bool) -> bool:
+    def _save_constraints(self, workspace):
+        original = workspace.last_saved_path or workspace.path
+        signed = bool(original and self.store.is_source_destination(original, signed_only=True)) or (
+            not workspace.last_saved_path and self.store.has_signed_pages(workspace.pages))
+        copy_only = signed or any(
+            edit.kind in ('page_geometry', 'seam_stamp', 'seam_remove', 'color_cleanup')
+            for ref in workspace.pages for edit in ref.edits
+        ) or any(self.store._source(ref.source_id).requires_copy for ref in workspace.pages)
+        return signed, copy_only
+
+    @staticmethod
+    def _overwrite_candidates(workspace):
+        return sorted({os.path.abspath(ref.source_path) for ref in workspace.pages
+                       if ref.source_path.lower().endswith('.pdf')}, key=os.path.normcase)
+
+    def _save_document(self, save_as: bool, *, require_copy: bool = False) -> bool:
+        from app.savesettings import (
+            SAVE_COPY, confirm_overwrite, default_save_mode, remember_overwrite_choice,
+        )
+        workspace = self.ws
         tools = getattr(self, "annotation_tools", None)
         if tools is not None and not tools.finish_text_box():
             return False
-        operation = self.store.write_operation(self.ws.pages, WriteOptions(outline=self.ws.outline))
+        operation = self.store.write_operation(workspace.pages, WriteOptions(outline=workspace.outline))
         if not self._allow_operation(operation):
             return False
-        if not self.ws.can_save():
-            QMessageBox.information(self, "无法保存", "至少保留 1 页才能保存。")
+        if not workspace.can_save():
+            QMessageBox.information(self, tr('无法保存'), tr('至少保留 1 页才能保存。'))
             return False
-        merged_output = self.ws.path is None and bool(self.ws.protected_paths)
-        page_tool_copy = any(edit.kind in ('page_geometry', 'seam_stamp', 'seam_remove')
-                             for ref in self.ws.pages for edit in ref.edits)
+        merged_output = workspace.path is None and bool(workspace.protected_paths)
+        original = workspace.last_saved_path or workspace.path
+        signed_copy, requires_copy = self._save_constraints(workspace)
+        requires_copy = requires_copy or require_copy
+        self._window_settings.sync()
+        mode = default_save_mode(self._window_settings)
         while True:
-            path = self.ws.path
-            is_ofd = bool(path and path.lower().endswith('.ofd'))
-            if save_as or not path or is_ofd or page_tool_copy:
-                suggested = (os.path.splitext(path)[0] + '_副本.pdf' if page_tool_copy and path else
-                             os.path.splitext(path)[0] + '.pdf' if is_ofd else path or "未命名.pdf")
-                path, _ = QFileDialog.getSaveFileName(self, "另存为 PDF" if is_ofd else "保存 PDF", export_path(suggested), "PDF (*.pdf)")
+            is_ofd = bool(original and original.lower().endswith('.ofd'))
+            path = workspace.last_saved_path or (workspace.path if mode == 'overwrite' else None)
+            remember_overwrite = False
+            selected_source = False
+            if not save_as and not requires_copy and not is_ofd and not path and mode == 'overwrite':
+                candidates = self._overwrite_candidates(workspace)
+                if candidates:
+                    path, remember_overwrite = confirm_overwrite(self, candidates, self._window_settings, allow_copy=True)
+                    if path is SAVE_COPY:
+                        save_as = requires_copy = True
+                        continue
+                    if not path:
+                        return False
+                    selected_source = True
+            use_save_target = bool(path) and not (save_as or requires_copy or is_ofd)
+            if not use_save_target:
+                suggested = (os.path.splitext(original)[0] + '.pdf' if is_ofd else
+                             os.path.splitext(original)[0] + tr('_副本.pdf') if original else tr('未命名.pdf'))
+                title = tr('另存副本（不含原数字签名）') if signed_copy else tr('另存为 PDF') if is_ofd else tr('保存 PDF')
+                path, _ = QFileDialog.getSaveFileName(self, title, export_path(suggested), "PDF (*.pdf)")
                 if not path:
                     return False
                 if not path.lower().endswith(".pdf"):
                     path += ".pdf"
-                if self.ws.blocks_save_to(path) or page_tool_copy and self.store.is_source_destination(path):
-                    QMessageBox.warning(
-                        self,
-                        "不能覆盖原件",
-                        "请另选一个新文件，以保留本次用过的原件。",
-                    )
+            initial_copy = mode == 'copy' and not workspace.last_saved_path and not save_as
+            if (workspace.blocks_save_to(path) and not use_save_target
+                    or (requires_copy or initial_copy) and self.store.is_source_destination(path)):
+                QMessageBox.warning(self, tr('不能覆盖原件'), tr('请另选一个新文件，以保留本次用过的原件。'))
+                return False
+            # A successful save establishes this workspace's current destination.
+            # Keep checking permissions and external changes, but do not ask again.
+            same_saved_target = (workspace.last_saved_path is not None
+                                 and os.path.normcase(os.path.abspath(path))
+                                 == os.path.normcase(os.path.abspath(workspace.last_saved_path)))
+            if not selected_source and not same_saved_target and os.path.exists(path) and self.store.is_source_destination(path):
+                path, remember_overwrite = confirm_overwrite(self, [path], self._window_settings, allow_copy=True)
+                if path is SAVE_COPY:
+                    save_as = requires_copy = True
+                    continue
+                if not path:
                     return False
             try:
-                before = list(self.ws.pages)
-                result = self._write_pdf(before, path, "保存 PDF", register_result=True)
+                snapshot = workspace._fingerprint()
+                pages_to_save, _, outline_to_save = snapshot
+                result = self._write_pdf(list(pages_to_save), path, tr('保存 PDF'), register_result=True, allow_tag_overwrite=True)
                 break
             except PdfError as exc:
-                self.ws.last_error = str(exc)
+                workspace.last_error = str(exc)
                 self.refresh()
-                box = QMessageBox(QMessageBox.Icon.Warning, "保存失败", str(exc), parent=self)
-                box.setInformativeText("修改仍保留在当前窗口，可另存到其他位置，或取消后继续编辑。")
-                copy_btn = box.addButton("另存为…", QMessageBox.ButtonRole.AcceptRole)
-                cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+                if isinstance(exc, PdfRecoveryError):
+                    QMessageBox.warning(self, tr('保存失败'),
+                                        str(exc) + tr('\n修改仍保留在当前窗口，原件未改动。'))
+                    return False
+                box = QMessageBox(QMessageBox.Icon.Warning, tr('保存失败'), str(exc), parent=self)
+                box.setInformativeText(tr('修改仍保留在当前窗口，可另存到其他位置，或取消后继续编辑。'))
+                copy_btn = box.addButton(tr('另存为…'), QMessageBox.ButtonRole.AcceptRole)
+                cancel = box.addButton(tr('取消'), QMessageBox.ButtonRole.RejectRole)
                 box.setDefaultButton(cancel)
                 box.setEscapeButton(cancel)
                 box.exec()
@@ -6326,40 +8146,58 @@ class MainWindow(QMainWindow):
                 save_as = True
         if result is None:
             return False
+        remember_overwrite_choice(self, self._window_settings, remember_overwrite, path, result.path)
         # 文件已经提交成功。界面或缓存更新出错时，不能再把本次写入报告为失败。
+        saved_current = workspace._fingerprint() == snapshot
         try:
             after = list(result.pages)
-            self.ws.rebase_to_saved_file(result.path, after)
-            mapping = self.model.remap(before, after)
-            self.store.remap_annotations(mapping)
-            if self._preview_key is not None and self._preview_key[:3] in mapping:
-                self._preview_key = (*mapping[self._preview_key[:3]], self._preview_key[3])
+            if saved_current:
+                workspace.rebase_to_saved_file(result.path, after)
+                mapping = self.model.remap(pages_to_save, after)
+                self.store.remap_annotations(mapping)
+                if self._preview_key is not None and self._preview_key[:3] in mapping:
+                    self._preview_key = (*mapping[self._preview_key[:3]], self._preview_key[3])
+            else:
+                workspace.record_saved_snapshot(result.path, after, outline_to_save)
+            self.reading_history.touch(result.path)
+            self._remember_reading_state()
             self.refresh()
             self._release_unused_docs()
-            self.statusBar().showMessage(f"已保存到 {result.path}", 8000)
+            message = tr('已保存到 {p0}', p0=f'{result.path}')
+            if not saved_current:
+                message += tr(' · 保存期间的修改仍待保存')
+            self.statusBar().showMessage(message, 8000)
             self._show_write_notes((result,))
         except Exception:
-            QMessageBox.warning(self, "文件已保存", f"文件已成功保存到：\n{result.path}\n界面刷新未完成，请重新打开该文件查看。")
+            QMessageBox.warning(self, tr('文件已保存'), tr('文件已成功保存到：\n{p0}\n界面刷新未完成，请重新打开该文件查看。', p0=f'{result.path}'))
         if merged_output:
             self._open_output_folder(os.path.dirname(result.path))
-        return True
+        return saved_current
 
     def print_document(self) -> None:
         if not self._allow_operation("print"):
             return
         if not self.ws.pages:
-            self.statusBar().showMessage("工作区没有页面可供打印")
+            self.statusBar().showMessage(tr('工作区没有页面可供打印'))
             return
         # 打印模块包含系统打印支持，按需加载可明显缩短日常双击打开 PDF 的启动时间。
         from app.printing import PrintDialog
 
         dlg = PrintDialog(self, self.ws, self.store)
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            self.statusBar().showMessage("已发送打印任务")
+            self.statusBar().showMessage(tr('已发送打印任务'))
+
+    def batch_print_documents(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(self, tr('批量打印'), "", tr('PDF 文件 (*.pdf)'))
+        if paths:
+            from app.printing import PrintDialog
+
+            if PrintDialog.for_files(self, paths).exec() == QDialog.DialogCode.Accepted:
+                self.statusBar().showMessage(tr('已发送打印任务'))
 
     def choose_default_application(self) -> None:
         if not getattr(sys, "frozen", False):
-            QMessageBox.information(self, "默认 PDF 应用", f"请运行打包后的 {APP_EXE_NAME}，再从此菜单设置默认应用。")
+            QMessageBox.information(self, tr('默认 PDF 应用'), tr('请运行打包后的 {p0}，再从此菜单设置默认应用。', p0=f'{APP_EXE_NAME}'))
             return
         from PyQt6.QtCore import QUrl
         from PyQt6.QtGui import QDesktopServices
@@ -6369,85 +8207,72 @@ class MainWindow(QMainWindow):
             register_pdf_application(sys.executable)
             if not QDesktopServices.openUrl(QUrl(default_apps_url(sys.executable))):
                 raise OSError(f"无法打开 Windows 设置，请在系统设置的「默认应用」中选择{APP_NAME}。")
-            self.statusBar().showMessage(f"请在 Windows 设置中将 .pdf 的默认应用选择为「{APP_NAME}」", 12000)
+            self.statusBar().showMessage(tr('请在 Windows 设置中将 .pdf 的默认应用选择为「{p0}」', p0=tr(APP_NAME)), 12000)
         except OSError as exc:
-            QMessageBox.warning(self, "默认应用设置", str(exc))
+            QMessageBox.warning(self, tr('默认应用设置'), str(exc))
 
-    def extract(self) -> None:
-        self._ensure_tools()
+    def _extract_pages(self, range_text: str, *, delete_after: bool = False) -> None:
         if not self._allow_operation("modify") or not self._allow_operation("copy"):
             return
+        workspace = self.ws
+        source_pages = workspace.pages
         try:
-            indices = self.ws.extract_indices(self.extract_range.text())
+            indices = workspace.extract_indices(range_text)
         except ValueError as exc:
-            QMessageBox.information(self, "抽取", str(exc))
+            QMessageBox.information(self, tr('抽取'), str(exc))
             return
-        path, _ = QFileDialog.getSaveFileName(self, "抽取为", export_path("抽取.pdf"), "PDF (*.pdf)")
+        if delete_after and len(indices) >= len(source_pages):
+            self.statusBar().showMessage(tr('至少保留 1 页才能保存。'), 4000)
+            return
+        title = tr('提取并删除页面') if delete_after else tr('抽取为')
+        path, _ = QFileDialog.getSaveFileName(self, title, export_path(tr('抽取.pdf')), "PDF (*.pdf)")
         if not path:
             return
         if not path.lower().endswith(".pdf"):
             path += ".pdf"
-        if self.ws.blocks_export_to(path):
+        if workspace.blocks_export_to(path):
             QMessageBox.warning(
                 self,
-                "不能覆盖来源",
-                "抽取写出的是另一个文件，不能覆盖当前文档或本次用过的源文件。请另选位置。",
+                tr('不能覆盖来源'),
+                tr('抽取写出的是另一个文件，不能覆盖当前文档或本次用过的源文件。请另选位置。'),
             )
             return
         try:
-            pages = [self.ws.pages[i] for i in indices]
-            result = self._write_pdf(pages, path, "抽取页面")
-            if result is not None:
-                self.statusBar().showMessage(f"已抽取到 {os.path.basename(result.path)}")
-                self._show_write_notes((result,))
+            pages = [source_pages[i] for i in indices]
+            result = self._write_pdf(pages, path, tr('抽取页面'))
         except PdfError as exc:
-            QMessageBox.warning(self, "抽取失败", str(exc))
+            QMessageBox.warning(self, tr('抽取失败'), str(exc))
+            return
+        if result is None:
+            return
+
+        name = os.path.basename(result.path)
+        if not delete_after:
+            self.statusBar().showMessage(tr('已抽取到 {p0}', p0=name))
+        elif (self.ws is not workspace or workspace.pages is not source_pages
+              or workspace.target_indices() != indices or self.store.operation_reason(source_pages, "modify")):
+            QMessageBox.information(self, title, tr('已提取到 {p0}。文档或选区已变化，未删除页面。', p0=name))
+        else:
+            workspace.delete_selected()
+            # 立即刷新，避免撤销栈排队的刷新覆盖下方提示。
+            self._undo_refresh_timer.stop()
+            self.refresh()
+            message = tr('已提取到 {p0}，已从当前文档删除所选页，可撤销', p0=name)
+            self.statusBar().showMessage(self.shortcut_manager.hint('edit.undo', message), 8000)
+        self._show_export_success(str(Path(result.path).parent), path=result.path)
+        self._show_write_notes((result,))
 
     def _split_groups(self) -> list[list[int]]:
         self._ensure_tools()
-        count = len(self.ws.pages)
-        if self.split_range_mode.isChecked():
-            return parse_range_segments(self.split_range.text(), count)
-        step = self.split_count.value() if self.split_every.isChecked() else 1
-        return [list(range(start, min(start + step, count))) for start in range(0, count, step)]
+        return self.split_options.groups(len(self.ws.pages))
 
     def split_selected_page(self) -> None:
-        if not self._allow_operation("modify") or not self._allow_operation("copy"):
-            return
-        targets = self.ws.target_indices()
-        if len(targets) != 1:
-            QMessageBox.information(self, "分割单页", "请先选择一页。")
-            return
-        from app.pagesplitui import PageSplitDialog
+        from app.pagesplitui import split_pages
+        split_pages(self)
 
-        index = targets[0]
-        ref = self.ws.pages[index]
-        try:
-            image = run_operation(self, "准备分割预览",
-                                  lambda progress: self.store.render_qimage(ref, 520))
-        except (PdfError, ValueError) as exc:
-            QMessageBox.warning(self, "无法预览页面", str(exc))
-            return
-        dialog = PageSplitDialog(self, image)
-        accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        direction, cuts, fit_a4 = dialog.direction.currentData(), tuple(v / 100 for v in dialog.cuts), dialog.fit_a4.isChecked()
-        dialog.deleteLater()
-        if not accepted or self.ws.pages[index] is not ref:
-            return
-        try:
-            def work(progress):
-                outline = (self.ws.outline if self.ws.outline is not None
-                           else self.store.outline_entries(tuple(self.ws.pages)))
-                return self.store.split_page(ref, direction, cuts, fit_a4=fit_a4), outline
-
-            incoming, outline = run_operation(self, "分割页面", work)
-            if self.ws.pages[index] is not ref:
-                raise ValueError("工作区已改变，请重新选择页面。")
-            self.ws.replace_page_with(index, incoming, outline=outline)
-            self.refresh()
-            self.statusBar().showMessage(f"已分割为 {len(incoming)} 页；Ctrl+Z 可撤销。", 6000)
-        except (PdfError, ValueError) as exc:
-            QMessageBox.warning(self, "分割失败", str(exc))
+    def crop_pages(self):
+        from app.pagecropui import crop_pages
+        crop_pages(self)
 
     def resize_pages(self):
         from app.pagetoolsui import resize_pages
@@ -6469,29 +8294,33 @@ class MainWindow(QMainWindow):
         from app.scanwhiteui import open_whitening
         open_whitening(self)
 
+    def open_color_cleanup(self):
+        from app.colorcleanupui import open_color_cleanup
+        open_color_cleanup(self)
+
     def split(self) -> None:
         if not self._allow_operation("modify") or not self._allow_operation("copy"):
             return
         if not self.ws.pages:
-            QMessageBox.information(self, "拆分", "工作区没有页面")
+            QMessageBox.information(self, tr('拆分'), tr('工作区没有页面'))
             return
         try:
             groups = self._split_groups()
         except ValueError as exc:
-            QMessageBox.information(self, "拆分", str(exc))
+            QMessageBox.information(self, tr('拆分'), str(exc))
             return
-        folder = QFileDialog.getExistingDirectory(self, "选择输出目录", str(output_directory() or ''))
+        folder = QFileDialog.getExistingDirectory(self, tr('选择输出目录'), str(output_directory() or ''))
         if not folder:
             return
-        stem = os.path.splitext(os.path.basename(self.ws.path or "拆分"))[0]
+        stem = os.path.splitext(os.path.basename(self.ws.path or tr('拆分')))[0]
         dests = [os.path.join(folder, f"{stem}_{i}.pdf") for i in range(1, len(groups) + 1)]
         blocked = [d for d in dests if self.ws.blocks_export_to(d)]
         if blocked:
             names = "、".join(os.path.basename(p) for p in blocked[:4])
             QMessageBox.warning(
                 self,
-                "不能覆盖来源",
-                f"拆分写出的是新文件，不能覆盖当前文档或本次用过的源文件。\n受阻：{names}",
+                tr('不能覆盖来源'),
+                tr('拆分写出的是新文件，不能覆盖当前文档或本次用过的源文件。\n受阻：{p0}', p0=f'{names}'),
             )
             return
         existing = [d for d in dests if os.path.exists(d)]
@@ -6503,25 +8332,26 @@ class MainWindow(QMainWindow):
             groups, dests = planned
         try:
             pages = list(self.ws.pages)
-            results = self._write_pdf(pages, None, "拆分 PDF", groups=groups, dests=dests)
+            results = self._write_pdf(pages, None, tr('拆分 PDF'), groups=groups, dests=dests)
             if results is not None:
-                self.statusBar().showMessage(f"已写出 {len(results)} 个文件，工作区未改动")
+                self.statusBar().showMessage(tr('已写出 {p0} 个文件，工作区未改动', p0=f'{len(results)}'))
                 self._show_write_notes(results)
                 if results:
+                    self._show_export_success(folder, path=results[0].path if len(results) == 1 else '')
                     self._open_output_folder(os.path.dirname(results[0].path))
         except PdfError as exc:
-            QMessageBox.warning(self, "拆分失败", str(exc) + "\n已完整写出的文件会保留。")
+            QMessageBox.warning(self, tr('拆分失败'), str(exc) + tr('\n已完整写出的文件会保留。'))
 
     def _ask_split_conflicts(self, existing: list[str]) -> str:
         box = QMessageBox(self)
-        box.setWindowTitle("文件已存在")
+        box.setWindowTitle(tr('文件已存在'))
         names = "、".join(os.path.basename(p) for p in existing[:6])
         extra = "…" if len(existing) > 6 else ""
-        box.setText(f"目标位置已有 {len(existing)} 个同名文件。")
-        box.setInformativeText(f"{names}{extra}\n覆盖会替换这些文件；签名与权限检查不通过的目标不会覆盖。")
-        overwrite = box.addButton("覆盖", QMessageBox.ButtonRole.AcceptRole)
-        skip = box.addButton("跳过", QMessageBox.ButtonRole.ActionRole)
-        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setText(tr('目标位置已有 {p0} 个同名文件。', p0=f'{len(existing)}'))
+        box.setInformativeText(tr('{p0}{p1}\n覆盖会替换这些文件；签名与权限检查不通过的目标不会覆盖。', p0=f'{names}', p1=f'{extra}'))
+        overwrite = box.addButton(tr('覆盖'), QMessageBox.ButtonRole.AcceptRole)
+        skip = box.addButton(tr('跳过'), QMessageBox.ButtonRole.ActionRole)
+        box.addButton(tr('取消'), QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(skip)
         box.exec()
         clicked = box.clickedButton()
@@ -6531,76 +8361,139 @@ class MainWindow(QMainWindow):
             return "skip"
         return "cancel"
 
-    def convert_to_excel(self) -> None:
+    def convert_to_excel(self, *, choose_settings=False) -> None:
+        if getattr(self, '_conv_thread', None) is not None or getattr(self, '_task_dialog', None) is not None:
+            return
+        workspace, store = self.ws, self.store
+        if not workspace.pages:
+            QMessageBox.information(self, tr('转换为 Excel'), tr('工作区没有页面，请先打开或拖入 PDF。'))
+            return
+
         self._ensure_tools()
-        if not self._allow_operation("copy"):
+        settings = self.excel_options
+        dialog = None
+        try:
+            if choose_settings:
+                from app.exportdialogs import ExcelExportDialog
+                dialog = ExcelExportDialog(workspace, self)
+                dialog.options.copy_from(settings)
+                if dialog.exec() != QDialog.DialogCode.Accepted:
+                    return
+                settings = dialog.options
+            indices = list(settings.indices(workspace))
+            content_mode = settings.content.currentData()
+            if dialog is not None:
+                self.excel_options.copy_from(settings)
+        except ValueError as exc:
+            QMessageBox.warning(self, tr('页码错误'), str(exc))
             return
-        if getattr(self, "_conv_thread", None) is not None:
+        finally:
+            if dialog is not None:
+                dialog.deleteLater()
+                # Release the shortcut bindings before the dialog's Python references are collected.
+                QCoreApplication.sendPostedEvents(dialog, QEvent.Type.DeferredDelete)
+
+        target_pages = [workspace.pages[i] for i in indices]
+        from app.pdf2excel.preflight import scan_pages
+
+        self._finish_document_checks(target_pages)
+        try:
+            scanned = run_operation(
+                self, tr('检查 Excel 转换页面'),
+                lambda progress, cancel: scan_pages(store, target_pages, progress, cancel),
+                cancellable=True,
+            )
+        except OperationCancelled:
+            self.statusBar().showMessage(tr('已取消检查扫描页，未生成 Excel。'), 6000)
             return
-        if not self.ws.pages:
-            QMessageBox.information(self, "转换为 Excel", "工作区没有页面，请先打开或拖入 PDF。")
+        except Exception as exc:
+            QMessageBox.warning(self, tr('转换提示'), tr('无法检查转换页面：{p0}', p0=str(exc)))
             return
 
-        # 确定要转换的页码索引 (0-based)
-        if self.convert_selected.isChecked():
-            indices = self.ws.target_indices()
-            if not indices:
-                QMessageBox.information(self, "转换为 Excel", "请先在页面列表中选择需要转换的页面。")
-                return
-        elif self.convert_range_mode.isChecked():
-            text = self.convert_range.text().strip()
-            if not text:
-                QMessageBox.information(self, "转换为 Excel", "请输入要转换的页码范围。")
-                return
-            try:
-                indices = parse_page_range(text, len(self.ws.pages))
-            except ValueError as exc:
-                QMessageBox.warning(self, "页码错误", str(exc))
-                return
-        else:
-            indices = list(range(len(self.ws.pages)))
+        ocr_runtime = None
+        if scanned:
+            box = QMessageBox(QMessageBox.Icon.Warning, tr('发现扫描页'),
+                              tr('所选 {p0} 页中有 {p1} 页可能是扫描件。',
+                                 p0=len(target_pages), p1=len(scanned)), parent=self)
+            box.setInformativeText(tr('直接转换可能无法提取这些页面的表格和可编辑文字。可先在本机识别，原 PDF 不会改动。'))
+            recognize = box.addButton(tr('OCR 后转换（推荐）'), QMessageBox.ButtonRole.AcceptRole)
+            skip = box.addButton(tr('忽略并直接转换'), QMessageBox.ButtonRole.ActionRole)
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.setDefaultButton(recognize)
+            box.exec()
+            clicked = box.clickedButton()
+            box.deleteLater()
+            if clicked is recognize:
+                from app.ocr.contracts import OCRError
+                from app.ocr.model_manager import default_runtime_dir
+                from app.ocrui import install_local_runtime
 
-        # 建议的输出文件名
-        include_all_content = bool(self.convert_content.currentData())
-        default_name = "内容导出.xlsx" if include_all_content else "表格导出.xlsx"
-        if self.ws.path:
-            base = os.path.splitext(os.path.basename(self.ws.path))[0]
+                reason = store.operation_reason([target_pages[i] for i in scanned], 'content_edit')
+                if reason:
+                    QMessageBox.information(self, tr('无法识别扫描页'), reason)
+                    return
+                try:
+                    ocr_runtime = default_runtime_dir()
+                    if not (ocr_runtime / 'manifest.json').is_file():
+                        if QMessageBox.question(
+                                self, tr('需要 OCR 增强包'),
+                                tr('尚未安装本地 OCR 增强包。是否选择官方离线 ZIP 安装？安装成功后将继续本次转换。'),
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                                QMessageBox.StandardButton.Yes) != QMessageBox.StandardButton.Yes or not install_local_runtime(self):
+                            self.statusBar().showMessage(tr('未安装 OCR 增强包，本次转换未开始。'), 6000)
+                            return
+                        ocr_runtime = default_runtime_dir()
+                except OCRError as exc:
+                    QMessageBox.warning(self, tr('无法识别扫描页'), str(exc))
+                    return
+            elif clicked is not skip:
+                return
+
+        source_path = workspace.path
+        default_name = tr('表格导出.xlsx') if content_mode == 'tables' else tr('内容导出.xlsx')
+        if source_path:
+            base = os.path.splitext(os.path.basename(source_path))[0]
             default_name = f"{base}.xlsx"
+        # 完整未编辑的 PDF 可由转换线程直接读取，其余情况由工作区页面生成临时副本。
+        can_use_source = (
+            not workspace.dirty and source_path and not source_path.lower().endswith('.ofd')
+            and indices == list(range(len(workspace.pages)))
+        )
+        source_pdf = source_path if can_use_source else None
 
         out_path, _ = QFileDialog.getSaveFileName(
-            self, "导出 Excel", export_path(default_name), "Excel 工作簿 (*.xlsx)",
+            self, tr('导出 Excel'), export_path(default_name, default_to_downloads=True), tr('Excel 工作簿 (*.xlsx)'),
+            options=QFileDialog.Option.DontConfirmOverwrite,
         )
         if not out_path:
             return
-        if not out_path.lower().endswith(".xlsx"):
-            out_path += ".xlsx"
-            if os.path.exists(out_path) and QMessageBox.question(
-                    self, "覆盖现有 Excel？", "补全扩展名后的 Excel 文件已存在，是否覆盖？",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+        if not out_path.lower().endswith('.xlsx'):
+            out_path += '.xlsx'
+
+        from app.output import stamp
+        try:
+            # Pin the version before asking for consent and keep it through OCR and commit.
+            expected_target = stamp(out_path)
+            if store.is_source_destination(out_path) or workspace.blocks_export_to(out_path):
+                QMessageBox.warning(self, tr('不能覆盖来源'), tr('请选择新的 Excel 文件名，不能覆盖源文档。'))
                 return
+        except OSError as exc:
+            QMessageBox.warning(self, tr('转换提示'), str(exc))
+            return
+        if expected_target is not None and QMessageBox.question(
+                self, tr('覆盖现有 Excel？'),
+                tr('“{p0}”已存在，是否覆盖？', p0=os.path.basename(out_path)),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
 
-        # 如果工作区未改动、且非加密文件、且是单文档全选，直接使用源文件；
-        # 否则（有旋转/删页/重排/合并/原文件加密），先将当前所见页面写入临时解密 PDF 进行分析
-        source_pdf = None
-
-        can_use_source = (
-            not self.ws.dirty
-            and self.ws.path
-            and not self.ws.path.lower().endswith('.ofd')
-            and len(self.ws.pages) == len(indices)
-            and indices == list(range(len(self.ws.pages)))
-        )
-
-        if can_use_source:
-            source_pdf = self.ws.path
-        target_pages = [self.ws.pages[i] for i in indices]
-
-        prog = TaskProgressDialog("PDF 转 Excel", self, cancellable=True)
+        prog = TaskProgressDialog(tr('PDF 转 Excel'), self, cancellable=True)
         prog.show()
 
         thread = ConversionThread(source_pdf, out_path, None, self,
-                                  store=self.store, pages=target_pages, include_all_content=include_all_content)
+                                  store=store, pages=target_pages, content_mode=content_mode,
+                                  expected_target=expected_target, ocr_runtime=ocr_runtime,
+                                  scan_indices=scanned if ocr_runtime is not None else ())
         self._conv_thread = thread
         self._conv_prog = prog
 
@@ -6623,39 +8516,37 @@ class MainWindow(QMainWindow):
             error_message = thread.error_message
             cleanup()
             if error_message:
-                QMessageBox.warning(self, "转换提示", error_message)
+                self._clear_export_notice()
+                QMessageBox.warning(self, tr('转换提示'), error_message)
                 return
             if not result.tables and not result.pages_exported:
+                self._clear_export_notice()
                 QMessageBox.warning(
                     self,
-                    "未检测到表格",
-                    f"所选页面中未检测到可提取的表格，未生成或覆盖 Excel 文件。\n"
-                    f"跳过页面：{result.pages_skipped}。\n"
-                    f"可选择“全部内容”保留正文与图片；扫描文字需先完成 OCR。",
+                    tr('未检测到表格'),
+                    tr('所选页面中未检测到可提取的表格，未生成或覆盖 Excel 文件。\n跳过页面：{p0}。\n可选择“全部内容”保留正文与图片；扫描文字需先完成 OCR。', p0=f'{result.pages_skipped}'),
                 )
                 return
 
-            page_summary = f"共导出页面：{result.pages_exported} 页\n" if result.include_all_content else ""
+            folder = str(Path(out_path).parent)
+            self.statusBar().showMessage(tr('已导出 Excel: {p0}', p0=f'{os.path.basename(out_path)}'))
+            if not report.warning_count and not result.pages_skipped and result.pages_exported == len(target_pages):
+                self._show_export_success(folder, path=out_path)
+                return
+
+            page_summary = tr('共导出页面：{p0} 页\n', p0=f'{result.pages_exported}') if result.include_all_content else ""
             msg = (
-                f"转换完成！\n"
-                f"已生成：{os.path.basename(out_path)}\n"
-                f"{page_summary}"
-                f"共提取表格：{len(result.tables)} 个\n"
-                f"转换摘要：{report.summary_text}"
+                tr('转换完成！\n已生成：{p0}\n{p1}共提取表格：{p2} 个\n转换摘要：{p3}', p0=f'{os.path.basename(out_path)}', p1=f'{page_summary}', p2=f'{len(result.tables)}', p3=f'{report.summary_text}')
             )
             if report.warning_count > 0:
-                msg += f"\n提示：有 {report.warning_count} 条提示，可展开详细信息查看。"
-            box = QMessageBox(QMessageBox.Icon.Information, "转换成功", msg, parent=self)
+                msg += tr('\n提示：有 {p0} 条提示，可展开详细信息查看。', p0=f'{report.warning_count}')
             details = list(result.warnings)
             for table_report in report.tables:
                 details.extend(
-                    f"第 {table_report.page_no} 页 / 表格 {table_report.table_index + 1}：{warning}"
+                    tr('第 {p0} 页 / 表格 {p1}：{p2}', p0=f'{table_report.page_no}', p1=f'{table_report.table_index + 1}', p2=f'{warning}')
                     for warning in table_report.warnings
                 )
-            if details:
-                box.setDetailedText("\n".join(details))
-            box.exec()
-            self.statusBar().showMessage(f"已导出 Excel: {os.path.basename(out_path)}")
+            self._show_export_details(tr('转换提示'), msg, folder, details=details)
 
         def on_cancel():
             thread.cancel()
@@ -6682,17 +8573,47 @@ class MainWindow(QMainWindow):
                 self.open_files_in_tabs(paths)
         event.acceptProposedAction()
 
+    def install_update(self, package):
+        if self.updates.managed_by_store:
+            return
+        self._pending_installer = package
+        try:
+            if self.close():
+                QApplication.instance().quit()
+            else:
+                self.statusBar().showMessage(tr('更新尚未安装，可稍后从更新窗口继续。'), 6500)
+        finally:
+            self._pending_installer = None
+
     def closeEvent(self, event) -> None:
-        if self._saving or self._confirming_leave or getattr(self, "_task_dialog", None) is not None:
+        if self._saving or self._confirming_leave or self.updates.downloading or getattr(self, "_task_dialog", None) is not None:
             event.ignore()
             return
         if getattr(self, "_conv_thread", None) is not None:
             self._conv_prog.request_cancel()
-            self.statusBar().showMessage("正在取消转换，结束后可关闭窗口")
+            self.statusBar().showMessage(tr('正在取消转换，结束后可关闭窗口'))
             event.ignore()
             return
+        reading_tab = self._active_tab()
+        self._save_current_tab_state()
         if self._confirm_leave_all_tabs():
+            package = getattr(self, '_pending_installer', None)
+            if package is not None:
+                try:
+                    run_operation(self, tr('正在启动更新安装程序'), lambda progress: package.launch(), show_delay_ms=0)
+                except (OSError, ValueError) as exc:
+                    self.updates.downloaded = None
+                    QMessageBox.warning(self, tr('未能启动更新'), str(exc) + '\n' + tr('可重试，或前往蓝奏云手动更新。'))
+                    event.ignore()
+                    return
+            if reading_tab is not None:
+                self.reading_history.touch(reading_tab.ws.path, existing_only=True)
+            self._history_timer.stop()
+            self._clipboard_cleanup_timer.stop()
             self._closing = True
+            if hasattr(self, 'attachments_panel'):
+                self.attachments_panel.stop_loading()
+            self.reader_interaction.reset()
             QApplication.instance().removeEventFilter(self)
             self._preparation_timer.stop()
             if self.arrange_preview is not None:
@@ -6708,12 +8629,12 @@ class MainWindow(QMainWindow):
             self._reading_settle_timer.stop()
             self._preview_timer.stop()
             self._view_zoom_timer.stop()
+            self._zoom_animation.stop()
             self._detail_timer.stop()
             self._render_status_timer.stop()
             self._render_show_timer.stop()
             self._render_hide_timer.stop()
             if hasattr(self, "arrange_view"):
-                self.arrange_view._drop_motion.stop()
                 self.arrange_view._drop_fade.stop()
             self._neighbor_pending.clear()
             self._preview_key = None
@@ -6722,6 +8643,8 @@ class MainWindow(QMainWindow):
             self._reading_cache.close()
             self.region_capture.cancel()
             self.text_selection.clear()
+            if getattr(self, '_translation', None) is not None:
+                self._translation.shutdown()
             for handler in (self.text_selection, self.search_bar):
                 self.preview_view.removeEventFilter(handler)
                 self.preview_view.viewport().removeEventFilter(handler)
@@ -6731,8 +8654,10 @@ class MainWindow(QMainWindow):
             if hasattr(self, "annotation_tools"):
                 self.annotation_tools.deactivate()
                 self.annotation_tools.remove_view_filters()
-            QThreadPool.globalInstance().waitForDone(1000)
-            run_operation(self, "关闭文档", lambda progress: self.store.close_all())
+            # The store synchronizes its own document locks. Do not wait for other
+            # windows' jobs or start a nested event loop during Qt window close.
+            self.store.close_all()
+            self._opened_attachments.clear()
             self._window_settings.setValue("mainWindow/geometry", self.immersive._geometry
                 if self.immersive.fullscreen else self.saveGeometry())
             self._window_settings.sync()

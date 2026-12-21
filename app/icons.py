@@ -3,29 +3,25 @@ from __future__ import annotations
 from functools import lru_cache
 
 from PyQt6.QtCore import QByteArray, QRectF, Qt
-from PyQt6.QtGui import QIcon, QPainter, QPixmap
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import QApplication
 
 from app.themes import ui_color
 
-# 24×24 outline glyphs, 1.5px stroke, 3px inset so they stay crisp at toolbar size.
-# Metaphors: document for PDF, tray-arrow for save, copy for save-as.
+# Legacy 24×24 outline glyphs keep their original rendering inset.
 _PATHS: dict[str, str] = {
+    'help': (
+        '<circle cx="12" cy="12" r="6.5"/>'
+        '<path d="M9.85 10.25a2.2 2.2 0 1 1 3.55 1.78c-.83.62-1.4.85-1.4 1.47"/>'
+        '<path d="M12 15.9v.05" stroke-width="1.8"/>'
+    ),
+    'merge': '<path d="M5 3v5c0 4 7 4 7 8v5M19 3v5c0 4-7 4-7 8m-3 2 3 3 3-3"/>',
+    'grip-vertical': '<path d="M9 5h.01M15 5h.01M9 12h.01M15 12h.01M9 19h.01M15 19h.01" stroke-width="3"/>',
     "search": '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/>',
     "folder-open": (
         '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/>'
         '<path d="M14 3v5h5"/>'
-    ),
-    "folder-plus": (
-        '<path d="M13 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h6"/>'
-        '<path d="M13 3v5h5"/>'
-        '<path d="M16 14h6"/><path d="M19 11v6"/>'
-    ),
-    "save": (
-        '<path d="M12 4v11"/>'
-        '<path d="m7.5 10.5 4.5 4.5 4.5-4.5"/>'
-        '<path d="M5 18h14"/>'
     ),
     "cloud-download": (
         '<path d="M7 17H6a4 4 0 0 1-.8-7.9 7 7 0 0 1 13.6 0A4 4 0 0 1 18 17h-1"/>'
@@ -35,10 +31,9 @@ _PATHS: dict[str, str] = {
         '<rect width="13" height="13" x="8" y="8" rx="2"/>'
         '<path d="M4 16V6a2 2 0 0 1 2-2h10"/>'
     ),
-    "print": (
-        '<path d="M6 9V3h12v6"/>'
-        '<path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/>'
-        '<path d="M6 14h12v7H6z"/>'
+    "copy": (
+        '<rect width="13" height="13" x="8" y="8" rx="2"/>'
+        '<path d="M4 16V6a2 2 0 0 1 2-2h10"/>'
     ),
     "layout-grid": (
         '<rect width="7" height="7" x="4" y="4" rx="1.5"/>'
@@ -85,10 +80,6 @@ _PATHS: dict[str, str] = {
         '<path d="M7.2 7.2a7.5 7.5 0 1 0 2.4-2.1"/>'
         '<path d="M4.5 4.5v5h5"/>'
     ),
-    "rotate-cw": (
-        '<path d="M16.8 7.2a7.5 7.5 0 1 1-2.4-2.1"/>'
-        '<path d="M19.5 4.5v5h-5"/>'
-    ),
     "trash": (
         '<path d="M5 8h14"/>'
         '<path d="M17.5 8v11.5a1.5 1.5 0 0 1-1.5 1.5h-8a1.5 1.5 0 0 1-1.5-1.5V8"/>'
@@ -99,12 +90,6 @@ _PATHS: dict[str, str] = {
         '<rect width="16" height="16" x="4" y="4" rx="2"/>'
         '<path d="m8 12.2 2.4 2.4 5.2-5.6"/>'
     ),
-    "scissors": (
-        '<circle cx="6.5" cy="7" r="2.5"/>'
-        '<circle cx="6.5" cy="17" r="2.5"/>'
-        '<path d="M8.7 8.7 20 18"/>'
-        '<path d="M8.7 15.3 20 6"/>'
-    ),
     "split": (
         '<rect width="6.5" height="16" x="4" y="4" rx="1.5"/>'
         '<rect width="6.5" height="16" x="13.5" y="4" rx="1.5"/>'
@@ -113,6 +98,8 @@ _PATHS: dict[str, str] = {
         '<path d="M19 12H6"/>'
         '<path d="m11 6-6 6 6 6"/>'
     ),
+    "arrow-up": '<path d="M12 19V5m-6 6 6-6 6 6"/>',
+    "arrow-down": '<path d="M12 5v14m-6-6 6 6 6-6"/>',
     "undo": '<path d="m9 4-5 5 5 5"/><path d="M4 9h9a7 7 0 0 1 0 14"/>',
     "redo": '<path d="m15 4 5 5-5 5"/><path d="M20 9h-9a7 7 0 0 0 0 14"/>',
     "chevron-left": '<path d="m15 18-6-6 6-6"/>',
@@ -128,14 +115,12 @@ _PATHS: dict[str, str] = {
         '<rect width="18" height="18" x="3" y="3" rx="2"/>'
         '<path d="M15 3v18"/>'
     ),
-    "highlighter": (
-        '<path d="m9 11-6 6v3h3l6-6"/>'
-        '<path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/>'
-    ),
     "pen": (
         '<path d="M12 20h9"/>'
         '<path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>'
     ),
+    "eraser": '<path d="m9 20-6-6a2 2 0 0 1 0-3l9-9a2 2 0 0 1 3 0l6 6a2 2 0 0 1 0 3l-9 9zM7 7l10 10M9 20h12"/>',
+    "eyedropper": '<path d="m16 3 5 5M15 4l-3 3 5 5 3-3M13 9l-9 9-1 4 4-1 9-9M6 16l3 3"/>',
     "sticky-note": (
         '<path d="M15 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>'
         '<path d="M15 3v5h5"/>'
@@ -149,31 +134,15 @@ _PATHS: dict[str, str] = {
         '<rect x="3" y="4" width="18" height="16" rx="1" stroke-dasharray="2 2"/>'
         '<path d="M8 9V8h8v1M12 8v9M10 17h4"/>'
     ),
-    "mosaic": (
-        '<rect x="3" y="3" width="18" height="18" rx="1"/>'
-        '<path d="M9 3v18M15 3v18M3 9h18M3 15h18"/>'
-        '<path d="M4.5 6h3M16.5 12h3M10.5 18h3" stroke-width="3"/>'
-    ),
-    "text-edit": (
-        '<path d="M3 7V5h10v2M8 5v11M5 16h6M3 20h8"/>'
-        '<path d="m13 17 6-6 3 3-6 6-4 1zM18 12l3 3"/>'
-    ),
     "annotation-select": (
         '<path d="M4 8V4h4M12 4h4M20 4v4M4 12v4M4 20h4M12 20h3"/>'
         '<path d="m13 10 2 10 2-4 4-2z"/>'
-    ),
-    "note-comment": (
-        '<path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-5 3V6a2 2 0 0 1 1-2z"/>'
-        '<path d="M8 9h9M8 13h6"/>'
-    ),
-    "ink-pen": (
-        '<path d="M3 17c3-8 5 5 8-2M3 21h10"/>'
-        '<path d="m12 12 7-7 3 3-7 7-4 1zM18 6l3 3"/>'
     ),
     "mouse-pointer": (
         '<path d="m3 3 7.07 16.97 2.51-7.39 7.39-2.51L3 3z"/>'
         '<path d="m13 13 6 6"/>'
     ),
+    "hand": '<path d="M8 13V6a1.5 1.5 0 0 1 3 0v6-8a1.5 1.5 0 0 1 3 0v8-6a1.5 1.5 0 0 1 3 0v6-3a1.5 1.5 0 0 1 3 0v6c0 4-2.5 6-6 6h-2c-2 0-3-1-4-2L4 14c-1-2 1-3 2-2l2 1z"/>',
     "bookmark": (
         '<path d="m19 21-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>'
     ),
@@ -182,14 +151,6 @@ _PATHS: dict[str, str] = {
     ),
     "circle": (
         '<circle cx="12" cy="12" r="9"/>'
-    ),
-    "arrow-up-right": (
-        '<path d="M7 17 17 7"/>'
-        '<path d="M7 7h10v10"/>'
-    ),
-    "underline": (
-        '<path d="M6 3v7a6 6 0 0 0 12 0V3"/>'
-        '<line x1="4" y1="21" x2="20" y2="21"/>'
     ),
     "x": (
         '<line x1="18" y1="6" x2="6" y2="18"/>'
@@ -211,18 +172,205 @@ _PATHS: dict[str, str] = {
         '<path d="M6.5 6.5 17.5 17.5"/>'
         '<path d="M17.5 6.5 6.5 17.5"/>'
     ),
-    "image": (
-        '<rect width="18" height="18" x="3" y="3" rx="2"/>'
-        '<circle cx="9" cy="9" r="2"/>'
-        '<path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>'
+    "translate": (
+        '<path d="m5 8 6 6"/>'
+        '<path d="m4 14 6-6 2-3"/>'
+        '<path d="M2 5h12"/>'
+        '<path d="M7 2h1"/>'
+        '<path d="m21 21-4.5-9-4.5 9"/>'
+        '<path d="M13.5 18h6"/>'
+    ),
+    "region-translate": (
+        '<path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M4 16v3a1 1 0 0 0 1 1h3M16 20h3a1 1 0 0 0 1-1v-3"/>'
+        '<path d="M8 9h5M10.5 7.5V9c0 2.5-1.5 4.2-3 5"/>'
+        '<path d="m13 16 2-4.5L17 16m-3.2-1.3h2.4"/>'
+    ),
+    "sliders": (
+        '<line x1="4" y1="6" x2="7" y2="6"/>'
+        '<line x1="11" y1="6" x2="20" y2="6"/>'
+        '<circle cx="9" cy="6" r="2"/>'
+        '<line x1="4" y1="12" x2="13" y2="12"/>'
+        '<line x1="17" y1="12" x2="20" y2="12"/>'
+        '<circle cx="15" cy="12" r="2"/>'
+        '<line x1="4" y1="18" x2="8" y2="18"/>'
+        '<line x1="12" y1="18" x2="20" y2="18"/>'
+        '<circle cx="10" cy="18" r="2"/>'
+    ),
+    "hard-drive": (
+        '<rect x="3" y="4" width="18" height="16" rx="2"/>'
+        '<line x1="3" y1="14" x2="21" y2="14"/>'
+        '<line x1="7" y1="17" x2="7.01" y2="17" stroke-width="2.4"/>'
+        '<line x1="11" y1="17" x2="11.01" y2="17" stroke-width="2.4"/>'
+    ),
+    "keyboard": (
+        '<rect x="2.5" y="5" width="19" height="14" rx="2"/>'
+        '<path d="M6.5 9h1M10 9h1M13.5 9h1M17 9h.5M6.5 12.5h1M10 12.5h1M13.5 12.5h1M17 12.5h.5M8 16h8"/>'
+    ),
+    "refresh-cw": (
+        '<path d="M20 11A8.1 8.1 0 0 0 5.5 6.8L3 9"/>'
+        '<path d="M3 4v5h5"/>'
+        '<path d="M4 13a8.1 8.1 0 0 0 14.5 4.2L21 15"/>'
+        '<path d="M21 20v-5h-5"/>'
     ),
 }
 
+_SPLIT_FILE_PAGE = (
+    '<path d="M5 2.75h2.75l2.75 2.75V19a2.25 2.25 0 0 1-2.25 2.25H5A2.25 2.25 0 0 1 2.75 19V5'
+    'A2.25 2.25 0 0 1 5 2.75zM7.75 2.75V5.5h2.75M5.5 11.5h2.25"/>'
+)
+_PAGE_ROTATE = (
+    '<path d="M21.25 12A9.25 9.25 0 1 1 12 2.75c3.4 0 6.5 2 8.75 5.75m.5-5.25V9h-5.75"/>'
+)
+
+
+_NOTE_OUTLINE = (
+    'M5 2.75h14A2.25 2.25 0 0 1 21.25 5v10.25l-6 6H5A2.25 2.25 0 0 1 2.75 19V5'
+    'A2.25 2.25 0 0 1 5 2.75z'
+)
+_NOTE_DETAILS = '<path d="M15.25 21.25v-4a2 2 0 0 1 2-2h4M7 7.75h10M7 11.5h7"/>'
+
+
+# These glyphs include their stroke in the centered 20-unit bounds of the 24-unit slot.
+_REFRESHED_PATHS: dict[str, str] = {
+    "document-open": (
+        '<path d="M2.75 18.5V5a2.25 2.25 0 0 1 2.25-2.25h3.5l2.5 3H17a2 2 0 0 1 2 2v2.5M2.75 18.5l3.5-6.75'
+        'a2.5 2.5 0 0 1 2.25-1.5H20a1.25 1.25 0 0 1 1.25 1.25c0 .2-.05.4-.14.6l-3.4 7.75a2.5 2.5 0 0 1-2.27 1.4H5A2.25 2.25 0 0 1 2.75 19z"/>'
+    ),
+    "save": (
+        '<path d="M12 2.75V15m-4.25-4.25L12 15l4.25-4.25M2.75 16.5V19A2.25 2.25 0 0 0 5 21.25h14'
+        'A2.25 2.25 0 0 0 21.25 19v-2.5M7 18h10"/>'
+    ),
+    "print": (
+        '<path d="M7 9V2.75h10V9M7 18H5a2.25 2.25 0 0 1-2.25-2.25v-4.5A2.25 2.25 0 0 1 5 9h14'
+        'a2.25 2.25 0 0 1 2.25 2.25v4.5A2.25 2.25 0 0 1 19 18h-2M7 14.5h10v6.75H7z"/>'
+    ),
+    "document-search": (
+        '<circle cx="9.75" cy="9.75" r="7"/>'
+        '<path d="M14.7 14.7l6.55 6.55"/>'
+    ),
+    "compress-pdf": (
+        '<path d="m3 3 6.5 6.5M4 9.5h5.5V4M21 21l-6.5-6.5M20 14.5h-5.5V20"/>'
+        '<path d="m21 3-6.5 6.5M20 9.5h-5.5V4M3 21l6.5-6.5M4 14.5h5.5V20"/>'
+    ),
+    "scan-text": (
+        '<path d="M3 8V5a2 2 0 0 1 2-2h3m8 0h3a2 2 0 0 1 2 2v3m0 8v3a2 2 0 0 1-2 2h-3'
+        'M8 21H5a2 2 0 0 1-2-2v-3M8 8h8m-4 0v8m-2 0h4"/>'
+    ),
+    "reader-zoom-out": (
+        '<circle cx="9.75" cy="9.75" r="7"/>'
+        '<path d="M14.7 14.7l6.55 6.55"/>'
+        '<path d="M6.75 9.75h6"/>'
+    ),
+    "reader-zoom-in": (
+        '<circle cx="9.75" cy="9.75" r="7"/>'
+        '<path d="M14.7 14.7l6.55 6.55"/>'
+        '<path d="M6.75 9.75h6m-3-3v6"/>'
+    ),
+    "reader-fit-width": '<path d="M2.75 2.75v18.5m18.5-18.5v18.5M6 12h12m-9-3-3 3 3 3m6-6 3 3-3 3"/>',
+    "page-sidebar": (
+        '<rect x="2.75" y="2.75" width="18.5" height="18.5" rx="2"/>'
+        '<path d="M9 2.75v18.5M5.5 7h1m-1 5h1m-1 5h1"/>'
+    ),
+    "merge-files": (
+        '<path d="M5 2.75h4l3 3h7A2.25 2.25 0 0 1 21.25 8v11A2.25 2.25 0 0 1 19 21.25H5'
+        'A2.25 2.25 0 0 1 2.75 19V5A2.25 2.25 0 0 1 5 2.75z"/>'
+        '<path d="M8 13.5h8M12 9.5v8"/>'
+    ),
+    "split-file": _SPLIT_FILE_PAGE + '<g transform="translate(10.75 0)">' + _SPLIT_FILE_PAGE + "</g>",
+    "extract-pages": '<path d="M12 6V2.75H2.75v14.5H6M16 11V6H6v15.25h10V17m-4-3h9.25m-3-3 3 3-3 3"/>',
+    "cut-pages": (
+        '<circle cx="6" cy="6" r="3.25"/><circle cx="6" cy="18" r="3.25"/>'
+        '<path d="m8.4 8.2 12 12M8.4 15.8l12-12"/>'
+    ),
+    "insert-page": (
+        '<path d="M13 2.75H5a2.25 2.25 0 0 0-2.25 2.25v14A2.25 2.25 0 0 0 5 21.25h7M13 2.75l5.5 5.5v2.25M13 2.75'
+        'v4a1.5 1.5 0 0 0 1.5 1.5h4"/>'
+        '<path d="M14.75 17.25h6.5M18 14v6.5"/>'
+    ),
+    "delete-page": (
+        '<path d="M2.75 7h18.5M8.5 7V4.5a1.75 1.75 0 0 1 1.75-1.75h3.5a1.75 1.75 0 0 1 1.75 1.75V7"/>'
+        '<path d="M5.25 7l1 12a2.5 2.5 0 0 0 2.5 2.25h6.5a2.5 2.5 0 0 0 2.5-2.25l1-12"/>'
+        '<path d="M9.75 11v6M14.25 11v6"/>'
+    ),
+    "page-rotate-left": '<g transform="translate(24 0) scale(-1 1)">' + _PAGE_ROTATE + "</g>",
+    "page-rotate-right": _PAGE_ROTATE,
+    "export-excel": (
+        '<rect x="2.75" y="2.75" width="18.5" height="18.5" rx="2"/>'
+        '<path d="M2.75 8.5h18.5M2.75 15h18.5M9 8.5v12.75M15 8.5v12.75"/>'
+    ),
+    "review-pointer": '<path d="M2.75 2.75 21.25 12.1 13.85 13.9 18.2 19.1 15.5 21.25 11.1 15.8 7 20.5z"/>',
+    "review-annotation-select": (
+        '<path d="M4.5 2.75H15a1.75 1.75 0 0 1 1.75 1.75v4.25A1.75 1.75 0 0 1 15 10.5H8l-5.25 3V4.5'
+        'A1.75 1.75 0 0 1 4.5 2.75zM6.25 6.75h6.5M12.75 12.5l1.6 8.75 2.45-3.65 4.45-1.35z"/>'
+    ),
+    "highlighter": (
+        '<path d="M14.25 2.75 21.25 8.75 15 15.5H9V9.25zM11.6 6.1l7 6"/>'
+        '<rect x="2.75" y="15.5" width="18.5" height="5.75" rx="1.25" fill="currentColor" fill-opacity=".18"/>'
+    ),
+    "underline": '<path d="M5.5 2.75v7.5a6.5 6.5 0 0 0 13 0v-7.5M2.75 21.25h18.5"/>',
+    "arrow-up-right": (
+        '<path d="M5.3 18.7 21.25 2.75m-7.5 0h7.5v7.5"/>'
+        '<circle cx="4.25" cy="19.75" r="1.5"/>'
+    ),
+    "note-comment": f'<path d="{_NOTE_OUTLINE}"/>{_NOTE_DETAILS}',
+    "text-edit": '<path d="M2.75 5.5h8.75m-8.75 6.5h8.75m-8.75 6.5h8.75M14 2.75h7.25m-3.625 0v18.5m-3.625 0h7.25"/>',
+    "mosaic": (
+        '<rect x="2.75" y="2.75" width="8" height="8" rx="1"/>'
+        '<rect x="13.25" y="13.25" width="8" height="8" rx="1"/>'
+        '<rect x="13.05" y="2" width="3.95" height="3.95" rx="0.55" fill="currentColor" stroke="none"/>'
+        '<rect x="18.05" y="2" width="3.95" height="3.95" rx="0.55" fill="currentColor" stroke="none"/>'
+        '<rect x="13.05" y="7.05" width="3.95" height="3.95" rx="0.55" fill="currentColor" stroke="none"/>'
+        '<rect x="18.05" y="7.05" width="3.95" height="3.95" rx="0.55" fill="currentColor" stroke="none"/>'
+        '<rect x="2" y="13.05" width="3.95" height="3.95" rx="0.55" fill="currentColor" stroke="none"/>'
+        '<rect x="7.05" y="13.05" width="3.95" height="3.95" rx="0.55" fill="currentColor" stroke="none"/>'
+        '<rect x="2" y="18.05" width="3.95" height="3.95" rx="0.55" fill="currentColor" stroke="none"/>'
+        '<rect x="7.05" y="18.05" width="3.95" height="3.95" rx="0.55" fill="currentColor" stroke="none"/>'
+    ),
+    "image": (
+        '<path d="M12.75 2.75H5A2.25 2.25 0 0 0 2.75 5v14A2.25 2.25 0 0 0 5 21.25h14A2.25 2.25 0 0 0 21.25 19v-7'
+        'M2.75 17.75l5.5-5.5 4.25 4.25 2.75-2.75 5.9 5.9M14.75 6h6.5M18 2.75v6.5"/>'
+        '<circle cx="8" cy="7.5" r="1.3" fill="currentColor" stroke="none"/>'
+    ),
+    "review-text-box": (
+        '<rect x="2.75" y="2.75" width="18.5" height="18.5" rx="2"/>'
+        '<path d="M7.25 7.5h9.5M12 7.5v9"/>'
+    ),
+    "ink-pen": (
+        '<path d="M2.75 21.25c.75-4.2 2.4-5.25 4.1-5.25 1.9 0 1.6 2.2 3.45 2.2 1.1 0 2.25-1.2 1.35-3.4'
+        'm0 0 1.1-4.75 7.3-7.3 1.2 1.2v3.1l-5.15 5.15zM17.1 5.7l2.75 2.75"/>'
+    ),
+    "review-rectangle": (
+        '<rect x="3.875" y="3.875" width="16.25" height="16.25" rx="0.4"/>'
+        '<rect x="2" y="2" width="3.75" height="3.75" rx="0.45" fill="currentColor" stroke="none"/>'
+        '<rect x="18.25" y="18.25" width="3.75" height="3.75" rx="0.45" fill="currentColor" stroke="none"/>'
+    ),
+    "review-ellipse": '<ellipse cx="12" cy="12" rx="11" ry="7.16" transform="rotate(-45 12 12)"/>',
+}
+
+
 _SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
-    'stroke="{color}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">'
+    'color="{color}" stroke="{color}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">'
     "{body}</svg>"
 )
+
+
+def note_marker_svg(color: str) -> bytes:
+    hue, saturation, _, _ = QColor(color).getHslF()
+    ink = QColor.fromHslF(hue, saturation * .32, .25)
+    paper = QColor.fromHslF(hue, saturation * .64, .91)
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="1.6 1.6 20.8 20.8" '
+        f'fill="none" stroke="{ink.name()}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">'
+        f'<path d="{_NOTE_OUTLINE}" fill="{paper.name()}"/>{_NOTE_DETAILS}'
+        '</svg>'
+    ).encode('utf-8')
+
+
+@lru_cache(maxsize=64)
+def note_marker(color: str) -> QSvgRenderer:
+    """Cache the parsed SVG for direct painting on GUI surfaces."""
+    return QSvgRenderer(QByteArray(note_marker_svg(color)))
 
 
 def _pixmap(name: str, color: str, logical: int, scale: float | None = None) -> QPixmap:
@@ -230,14 +378,18 @@ def _pixmap(name: str, color: str, logical: int, scale: float | None = None) -> 
         app = QApplication.instance()
         scale = max(float(app.devicePixelRatio()) if app else 1.0, 2.0)
     px = max(1, int(round(logical * scale)))
-    svg = _SVG.format(color=color, body=_PATHS[name]).encode("utf-8")
+    body = _REFRESHED_PATHS.get(name)
+    inset = 0.0
+    if body is None:
+        body = _PATHS[name]
+        inset = px * 0.06
+    svg = _SVG.format(color=color, body=body).encode("utf-8")
     renderer = QSvgRenderer(QByteArray(svg))
     pm = QPixmap(px, px)
     pm.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pm)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-    inset = px * 0.06
     renderer.render(painter, QRectF(inset, inset, px - 2 * inset, px - 2 * inset))
     painter.end()
     pm.setDevicePixelRatio(scale)

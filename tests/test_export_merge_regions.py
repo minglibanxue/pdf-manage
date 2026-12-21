@@ -167,10 +167,19 @@ def test_local_grid_does_not_split_whole_shaded_table(tmp_path, dark, sparse, ti
         root = ET.fromstring(archive.read('word/document.xml'))
     tables = list(root.iter(f'{{{W}}}tbl'))
     assert len(tables) == 1
-    assert len(tables[0].findall(f'{{{W}}}tr')) == len(expected)
     assert len(tables[0].find(f'{{{W}}}tblGrid')) == 4
+    word_rows = [
+        [''.join(node.text or '' for node in cell.iter(f'{{{W}}}t')) for cell in row.findall(f'{{{W}}}tc')]
+        for row in tables[0].findall(f'{{{W}}}tr')
+    ]
+    # Check cell ownership and character coverage across Word's OCR spacing recovery.
+    assert [[''.join(text.split()) for text in row] for row in word_rows] == expected
     if tinted:
-        for index in (1, 3):
-            row = tables[0].findall(f'{{{W}}}tr')[index]
-            assert all(cell.find(f'{{{W}}}tcPr/{{{W}}}shd') is not None for cell in row.findall(f'{{{W}}}tc'))
+        rows = tables[0].findall(f'{{{W}}}tr')
+        for index in (1,3):
+            fills = rows[index].findall(f'{{{W}}}tc/{{{W}}}tcPr/{{{W}}}shd')
+            assert len(fills)==4
+            for fill in fills:
+                rgb=bytes.fromhex(fill.get(f'{{{W}}}fill'))
+                assert max(abs(value-tint) for value,tint in zip(rgb,(245,251,255)))<=2
     assert source.read_bytes() == before

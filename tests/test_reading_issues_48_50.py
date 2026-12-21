@@ -29,7 +29,18 @@ def reader(qapp, tmp_path):
     window.ws.load_first_or_merge(window.store.load(str(path)), str(path))
     window.refresh()
     window.show()
-    QTest.qWait(80)
+    # Geometry assertions need the initial rendering and deferred layout to finish.
+    timers = (window._reading_timer, window._reading_settle_timer, window._preview_timer,
+              window._detail_timer, window._preparation_timer,
+              window._render_show_timer, window._render_hide_timer)
+    for _ in range(500):
+        qapp.processEvents()
+        if (not window.rendering.active and not window.rendering.pending
+                and not window._reading_cache.busy and not any(timer.isActive() for timer in timers)):
+            break
+        QTest.qWait(10)
+    else:
+        pytest.fail('The initial document rendering did not settle before checking sidebar geometry')
     yield window
     window.ws.reset()
     window.close()
@@ -121,6 +132,19 @@ def test_outline_following_respects_collapse_all_when_reading_or_reopening_the_s
     panel.expand_all_action.trigger()
     assert all(item.isExpanded() for item in panel._items if item.childCount())
     assert panel.tree.currentItem().text(0) == 'Topic B'
+
+
+def test_manual_collapse_only_stops_following_inside_that_branch(reader):
+    panel = nested_outline(reader)
+    panel._items[4].setExpanded(False)
+    reader.ws.select_index(3)
+    panel.sync_position(force=True)
+    assert panel.tree.currentItem().text(0) == 'Detail A'
+    assert not panel._items[4].isExpanded()
+    reader.ws.select_index(6)
+    panel.sync_position(force=True)
+    assert panel.tree.currentItem().text(0) == 'Chapter B'
+    assert not panel._items[4].isExpanded()
 
 
 def test_outline_bulk_view_actions_are_available_in_read_only_menus_and_disabled_when_empty(reader, monkeypatch):

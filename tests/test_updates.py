@@ -7,7 +7,7 @@ from PyQt6.QtCore import QSettings
 from PyQt6.QtNetwork import QNetworkReply
 from PyQt6.QtWidgets import QApplication
 
-from app import APP_PROJECT_URL, APP_SLUG
+from app import APP_EDGE_URL, APP_PROJECT_URL, APP_SLUG
 from app import updates
 
 
@@ -17,7 +17,8 @@ def qapp():
 
 
 @pytest.fixture
-def checker(qapp, tmp_path):
+def checker(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(updates, "period_store_path", lambda: tmp_path / "shared-periods.json")
     settings = QSettings(str(tmp_path / "updates.ini"), QSettings.Format.IniFormat)
     instance = updates.UpdateChecker(settings)
     yield instance
@@ -53,11 +54,12 @@ def test_preview_release_metadata_is_never_offered_as_a_stable_update():
 
 
 def test_public_and_windows_version_metadata_share_one_source():
-    from app import APP_IS_PRERELEASE, APP_VERSION_CORE, APP_VERSION_DISPLAY, APP_VERSION_PARTS, __version__
+    from app import APP_IS_PRERELEASE, APP_RELEASE_CHANNEL, APP_VERSION_CORE, APP_VERSION_DISPLAY, APP_VERSION_PARTS, __version__
     assert APP_VERSION_CORE == __version__.split("-", 1)[0]
     assert APP_VERSION_PARTS == tuple(map(int, APP_VERSION_CORE.split(".")))
     assert len(APP_VERSION_PARTS) == 3 and all(0 <= value <= 65535 for value in APP_VERSION_PARTS)
-    assert APP_IS_PRERELEASE == ("-" in __version__)
+    assert APP_RELEASE_CHANNEL in ('stable', 'preview')
+    assert APP_IS_PRERELEASE == (APP_RELEASE_CHANNEL == 'preview' or '-' in __version__)
     assert ("预览版" in APP_VERSION_DISPLAY) == APP_IS_PRERELEASE
 
 
@@ -163,11 +165,253 @@ def test_download_opens_only_fixed_repository_and_restores_notice(checker, monke
     opened = []
     monkeypatch.setattr(updates.QDesktopServices, "openUrl", lambda url: opened.append(url.toString()) or True)
     assert checker.open_release_page()
-    assert opened == [f"{APP_PROJECT_URL}/releases/tag/v99999.0.0"]
+    assert opened == [f"{APP_EDGE_URL}/go/tag/v99999.0.0"]
+    checker.latest_tag = ""
+    assert checker.open_release_page()
+    assert opened[-1] == f"{APP_EDGE_URL}/go/releases"
     assert updates.UpdateChecker(checker.settings).update_available
     monkeypatch.setattr(updates.QDesktopServices, "openUrl", lambda url: False)
     assert not checker.open_release_page()
     assert "无法打开浏览器" in checker.message
+
+
+def test_settings_check_starts_a_fresh_request_with_cached_release(checker, qapp, monkeypatch):
+    from PyQt6.QtWidgets import QLabel, QWidget
+    from app.settingsui import SettingsCenterDialog
+    from app.updateui import UpdateDialog, UpdateSettingsDialog
+
+    checker.last_check_succeeded = True
+    checker.release_notes = "Cached release notes"
+    checked = []
+    monkeypatch.setattr(checker, 'check', lambda: checked.append(True))
+    monkeypatch.setattr(UpdateDialog, 'exec', lambda _dialog: qapp.processEvents())
+    host = QWidget()
+    host.updates = checker
+    host._window_settings = checker.settings
+    host._portable_menu_enabled = False
+    host.choose_default_application = lambda: None
+    dialog = SettingsCenterDialog(host, initial_tab='system')
+    standalone = UpdateSettingsDialog(checker)
+    try:
+        for settings_dialog in (dialog, standalone):
+            labels = {label.text() for label in settings_dialog.findChildren(QLabel)}
+            assert updates.update_check_disclosure() in labels
+        dialog.check_updates_btn.click()
+        assert checked == [True]
+    finally:
+        dialog.close()
+        standalone.close()
+        host.deleteLater()
+        standalone.deleteLater()
+
+
+def test_about_dialog_routes_github_link_through_edge(checker, qapp):
+    from PyQt6.QtWidgets import QLabel
+    from app.aboutui import AboutDialog
+
+    dialog = AboutDialog(updates=checker)
+    try:
+        link = dialog.findChild(QLabel, "aboutProjectLink")
+        assert link is not None
+        assert f'href="{APP_EDGE_URL}/go/repo"' in link.text()
+        assert APP_PROJECT_URL.removeprefix("https://") in link.text()
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        qapp.processEvents()
+
+
+def test_store_package_uses_store_updates_even_with_cached_release(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QLabel, QPushButton
+    from app.aboutui import AboutDialog
+    from app.settingsui import SettingsCenterDialog
+    from app.ui import MainWindow
+    from app.updateui import UpdateDialog, show_update_dialog
+
+    settings = QSettings(str(tmp_path / "store.ini"), QSettings.Format.IniFormat)
+    settings.setValue("updates/latestTag", "v99999.0.0")
+    settings.setValue(updates.AUTOMATIC_UPDATES_KEY, True)
+    settings.setValue(updates.UPDATE_REMINDERS_KEY, True)
+    monkeypatch.setattr(updates, "is_msix", lambda: True)
+    monkeypatch.setattr("app.ui.preferences", lambda *_args: settings)
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("A Store package entered the standalone update flow")
+
+    monkeypatch.setattr(updates.UpdateChecker, "_start_request", unexpected)
+    monkeypatch.setattr(updates, "installed_directory", unexpected)
+    monkeypatch.setattr(updates.QDesktopServices, "openUrl", unexpected)
+    monkeypatch.setattr(UpdateDialog, "exec", unexpected)
+
+    window = MainWindow(resume_last=False)
+    checker = window.updates
+    about = AboutDialog(window, checker)
+    center = SettingsCenterDialog(window, initial_tab="system")
+    try:
+        checker.start()
+        checker.check_if_due()
+        checker.check()
+        show_update_dialog(window, checker, check_now=True)
+        window.install_update(SimpleNamespace(launch=unexpected))
+        assert not checker.open_release_page()
+        assert not checker.can_self_update
+        assert not checker.update_available
+        assert not checker._startup_timer.isActive()
+        assert not checker._automatic_timer.isActive()
+        assert not settings.contains("updates/lastAttempt")
+        assert not settings.contains("updates/seenEver")
+        assert window.update_notice_button.isHidden()
+        assert about.findChild(QPushButton, "aboutCheckUpdates") is None
+        assert center._update_source is None
+        assert any("Microsoft Store" in label.text() for label in about.findChildren(QLabel))
+        assert "Microsoft Store" in center.page_subtitle.text()
+    finally:
+        about.close()
+        center.close()
+        window.close()
+
+
+def test_edge_period_flags_deduplicate_without_any_device_id(tmp_path, monkeypatch):
+    from datetime import datetime
+    from urllib.parse import parse_qs, urlparse
+
+    shared_file = tmp_path / "shared-periods.json"
+    monkeypatch.setattr(updates, "period_store_path", lambda: shared_file)
+    settings = QSettings(str(tmp_path / "periods.ini"), QSettings.Format.IniFormat)
+    monkeypatch.setattr(updates, "is_msix", lambda: False)
+    monkeypatch.setattr(updates, "portable_root", lambda: None)
+    monkeypatch.setattr(updates, "installed_directory", lambda: tmp_path)
+
+    def params(url):
+        return parse_qs(urlparse(url).query)
+
+    day1 = datetime(2026, 12, 7, 10, 0, tzinfo=updates.STATS_TZ)  # Monday, W50
+    url1, pending1 = updates.edge_check_url(updates.GITHUB_SOURCE, settings, now=day1)
+    assert params(url1) == {"mode": ["setup"], "n": ["1"], "d": ["1"], "w": ["1"], "m": ["1"]}
+    # Before committing (e.g. offline failure), retry still carries the same period flags.
+    url1_retry, _ = updates.edge_check_url(updates.GITHUB_SOURCE, settings, now=day1)
+    assert params(url1_retry) == params(url1)
+
+    updates.save_period_marks(settings, pending1)
+
+    # Same day repeat sends only mode, never double-counting DAU/WAU/MAU/new.
+    url1_again, pending1_again = updates.edge_check_url(updates.GITHUB_SOURCE, settings, now=day1)
+    assert params(url1_again) == {"mode": ["setup"]} and pending1_again == {}
+
+    # Next day in the same week & month sends only d=1.
+    day2 = datetime(2026, 12, 8, 9, 0, tzinfo=updates.STATS_TZ)
+    url2, pending2 = updates.edge_check_url(updates.GITHUB_SOURCE, settings, now=day2)
+    assert params(url2) == {"mode": ["setup"], "d": ["1"]}
+    updates.save_period_marks(settings, pending2)
+
+    # Next week in the same month sends d=1 and w=1.
+    next_week = datetime(2026, 12, 14, 9, 0, tzinfo=updates.STATS_TZ)
+    url3, pending3 = updates.edge_check_url(updates.GITHUB_SOURCE, settings, now=next_week)
+    assert params(url3) == {"mode": ["setup"], "d": ["1"], "w": ["1"]}
+    updates.save_period_marks(settings, pending3)
+
+    # Next month sends d=1, w=1, m=1, and never n=1 again.
+    next_month = datetime(2027, 1, 4, 9, 0, tzinfo=updates.STATS_TZ)
+    url4, _ = updates.edge_check_url(updates.GITHUB_SOURCE, settings, now=next_month)
+    assert params(url4) == {"mode": ["setup"], "d": ["1"], "w": ["1"], "m": ["1"]}
+
+
+def test_portable_new_folder_reuses_shared_periods_without_double_counting(tmp_path, monkeypatch):
+    from datetime import datetime
+    from urllib.parse import parse_qs, urlparse
+
+    shared_file = tmp_path / "localappdata" / "update-periods.json"
+    monkeypatch.setattr(updates, "period_store_path", lambda: shared_file)
+    monkeypatch.setattr(updates, "is_msix", lambda: False)
+    monkeypatch.setattr(updates, "portable_root", lambda: tmp_path / "portable-v1")
+    monkeypatch.setattr(updates, "installed_directory", lambda: None)
+
+    def params(url):
+        return parse_qs(urlparse(url).query)
+
+    day1 = datetime(2026, 12, 17, 10, 0, tzinfo=updates.STATS_TZ)
+    folder_a = QSettings(str(tmp_path / "portable-v1" / "preferences.ini"), QSettings.Format.IniFormat)
+    url_a, pending_a = updates.edge_check_url(updates.GITHUB_SOURCE, folder_a, now=day1)
+    assert params(url_a) == {"mode": ["portable"], "n": ["1"], "d": ["1"], "w": ["1"], "m": ["1"]}
+    updates.save_period_marks(folder_a, pending_a)
+    saved = json.loads(shared_file.read_text(encoding="utf-8"))
+    assert set(saved) == {"seenEver", "seenDay", "seenWeek", "seenMonth"}
+
+    # User unzips a new portable release into a brand-new folder with empty preferences.ini.
+    folder_b = QSettings(str(tmp_path / "portable-v2" / "preferences.ini"), QSettings.Format.IniFormat)
+    url_b_same_day, pending_b_same_day = updates.edge_check_url(updates.GITHUB_SOURCE, folder_b, now=day1)
+    assert params(url_b_same_day) == {"mode": ["portable"]} and pending_b_same_day == {}
+
+    # Next day in the new folder counts DAU once, but never re-counts new/WAU/MAU.
+    day2 = datetime(2026, 12, 18, 9, 0, tzinfo=updates.STATS_TZ)
+    url_b_day2, _ = updates.edge_check_url(updates.GITHUB_SOURCE, folder_b, now=day2)
+    assert params(url_b_day2) == {"mode": ["portable"], "d": ["1"]}
+
+
+def test_legacy_upgrade_does_not_inflate_new_installs_and_unwritable_shared_path_falls_back(tmp_path, monkeypatch):
+    from datetime import datetime
+    from urllib.parse import parse_qs, urlparse
+
+    day1 = datetime(2026, 12, 17, 10, 0, tzinfo=updates.STATS_TZ)
+    monkeypatch.setattr(updates, "is_msix", lambda: False)
+    monkeypatch.setattr(updates, "portable_root", lambda: None)
+    monkeypatch.setattr(updates, "installed_directory", lambda: tmp_path)
+
+    # Legacy pre-tracking profile already has updates/latestTag -> must NOT emit n=1.
+    shared_file = tmp_path / "shared-legacy.json"
+    monkeypatch.setattr(updates, "period_store_path", lambda: shared_file)
+    legacy = QSettings(str(tmp_path / "legacy.ini"), QSettings.Format.IniFormat)
+    legacy.setValue("updates/latestTag", "v1.3.3")
+    url_legacy, pending_legacy = updates.edge_check_url(updates.GITHUB_SOURCE, legacy, now=day1)
+    assert parse_qs(urlparse(url_legacy).query) == {"mode": ["setup"], "d": ["1"], "w": ["1"], "m": ["1"]}
+    assert pending_legacy["updates/seenEver"] is True
+
+    # Brand-new profile with only onboarding/UI keys still emits n=1.
+    monkeypatch.setattr(updates, "period_store_path", lambda: tmp_path / "shared-fresh.json")
+    fresh = QSettings(str(tmp_path / "fresh.ini"), QSettings.Format.IniFormat)
+    fresh.setValue("onboarding/quickStartSeen", True)
+    url_fresh, _ = updates.edge_check_url(updates.GITHUB_SOURCE, fresh, now=day1)
+    assert parse_qs(urlparse(url_fresh).query) == {"mode": ["setup"], "n": ["1"], "d": ["1"], "w": ["1"], "m": ["1"]}
+
+    # Unwritable shared path (parent is a regular file) must fail silently and fall back to QSettings.
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(updates, "period_store_path", lambda: blocker / "update-periods.json")
+    fallback = QSettings(str(tmp_path / "fallback.ini"), QSettings.Format.IniFormat)
+    url_fb, pending_fb = updates.edge_check_url(updates.GITHUB_SOURCE, fallback, now=day1)
+    assert parse_qs(urlparse(url_fb).query)["n"] == ["1"]
+    updates.save_period_marks(fallback, pending_fb)
+    assert fallback.value("updates/seenEver", False, type=bool) is True
+    url_fb_again, _ = updates.edge_check_url(updates.GITHUB_SOURCE, fallback, now=day1)
+    assert parse_qs(urlparse(url_fb_again).query) == {"mode": ["setup"]}
+
+
+def test_edge_period_flags_commit_only_when_worker_was_reached(checker):
+    from urllib.parse import parse_qs, urlparse
+
+    # Offline (status=None): must NOT commit period flags.
+    checker._using_edge = True
+    checker._pending_periods = {"updates/seenEver": True, "updates/seenDay": "2026-12-07"}
+    checker._reply = SimpleNamespace(
+        bytesAvailable=lambda: 0, attribute=lambda key: None,
+        error=lambda: QNetworkReply.NetworkError.TimeoutError, deleteLater=lambda: None,
+    )
+    checker._finished()
+    assert not checker.settings.value("updates/seenEver", False, type=bool)
+    assert str(checker.settings.value("updates/seenDay", "")) == ""
+
+    # Worker returned HTTP 502 (already logged hit): MUST commit period flags so retry won't double-count.
+    checker._using_edge = True
+    checker._pending_periods = {"updates/seenEver": True, "updates/seenDay": "2026-12-07"}
+    checker._reply = SimpleNamespace(
+        bytesAvailable=lambda: 0, attribute=lambda key: 502,
+        error=lambda: QNetworkReply.NetworkError.InternalServerError, deleteLater=lambda: None,
+    )
+    checker._finished()
+    assert checker.settings.value("updates/seenEver", False, type=bool) is True
+    assert str(checker.settings.value("updates/seenDay", "")) == "2026-12-07"
+    url_after, _ = updates.edge_check_url(updates.GITHUB_SOURCE, checker.settings)
+    assert "n" not in parse_qs(urlparse(url_after).query)
 
 
 def test_redirect_fallback_extracts_valid_tag_and_rejects_untrusted_locations():
@@ -285,6 +529,99 @@ def test_release_entries_preserve_unfamiliar_copy_and_continuation_lines():
     assert ("说明", "需要组件。") in entries
     assert "一段没有分类的说明。" in "\n".join(text for _, text in entries)
     assert ("", "其他未分类内容") in entries
+
+
+@pytest.mark.parametrize("source", [updates.GITEE_SOURCE, updates.GITHUB_SOURCE])
+def test_installed_update_dialog_opens_the_gitee_release_for_manual_updates(checker, tmp_path, monkeypatch, source):
+    from PyQt6.QtCore import QObject
+    from app.release_mirror import gitee_releases_url
+    from app.updateui import UpdateDialog
+
+    host = QObject()
+    host.install_update = lambda _: pytest.fail("Manual downloads must not launch an installer.")
+    checker.setParent(host)
+    monkeypatch.setattr(updates, "installed_directory", lambda: tmp_path)
+    checker.release_source = checker._latest_tag_source = source
+    checker.latest_tag = "v99999.0.0"
+    opened = []
+    monkeypatch.setattr(updates.QDesktopServices, "openUrl", lambda url: opened.append(url.toString()) or True)
+    dialog = UpdateDialog(checker)
+    try:
+        assert dialog.gitee_button.text() == "Gitee 手动更新"
+        dialog.gitee_button.click()
+        expected = gitee_releases_url()
+        if source == updates.GITEE_SOURCE:
+            expected += f"/tag/{checker.latest_tag}"
+        assert opened == [expected]
+        assert checker.release_source == source
+    finally:
+        dialog.close()
+        checker.setParent(None)
+
+
+def test_portable_update_dialog_has_distinct_release_sources(checker, monkeypatch):
+    from app.release_mirror import gitee_releases_url
+    from app.updateui import UpdateDialog
+
+    monkeypatch.setattr(updates, "installed_directory", lambda: None)
+    checker.release_source = checker._latest_tag_source = updates.GITEE_SOURCE
+    checker._github_page_uses_edge = False
+    checker.latest_tag = "v99999.0.0"
+    opened = []
+    monkeypatch.setattr(updates.QDesktopServices, "openUrl", lambda url: opened.append(url.toString()) or True)
+    dialog = UpdateDialog(checker)
+    try:
+        assert (dialog.github_button.text(), dialog.gitee_button.text()) == ("GitHub 下载", "Gitee 下载")
+        dialog.github_button.click()
+        dialog.gitee_button.click()
+        assert opened == [updates.LATEST_RELEASE_URL, f"{gitee_releases_url()}/tag/{checker.latest_tag}"]
+    finally:
+        dialog.close()
+
+
+def test_update_dialog_hides_mirror_shortcuts_and_renders_other_links_safely(checker, qapp, monkeypatch):
+    from PyQt6.QtCore import QPoint, Qt
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QLabel
+    from app.release_mirror import OCR_NAME, gitee_download_url
+    from app.updateui import UpdateDialog
+
+    page = f"{APP_PROJECT_URL}/releases/tag/v1.5.3"
+    ocr_url = gitee_download_url("v1.3.4", OCR_NAME)
+    mirror_shortcuts = (
+        f"[下载本版兼容的 OCR 增强包]({ocr_url})\n\n"
+        f"[GitHub 正式发布]({page})\n\n"
+    )
+    checker.release_notes = mirror_shortcuts + (
+        f"[版本迁移指南]({page})\n\n"
+        f"- 新增：<b>正文</b>，[筛选结果]({page}?from=app&series=1) [本地文字](file:///note.txt)\n"
+        f"- 说明：[使用指南]({page})。可以在此查看说明。"
+    )
+    opened = []
+    monkeypatch.setattr(updates.QDesktopServices, "openUrl", lambda url: opened.append(url.toString()) or True)
+    dialog = UpdateDialog(checker)
+    dialog.show()
+    qapp.processEvents()
+    try:
+        entries = dialog.findChildren(QLabel, "releaseEntry")
+        assert all("GitHub 正式发布" not in label.text() and OCR_NAME not in label.text() for label in entries)
+        standalone = next(label for label in entries if "版本迁移指南" in label.text())
+        inline = next(label for label in entries if "筛选结果" in label.text())
+        assert standalone.textFormat() == Qt.TextFormat.RichText and not standalone.openExternalLinks()
+        assert "&lt;b&gt;正文&lt;/b&gt;" in inline.text()
+        assert 'from=app&amp;series=1' in inline.text()
+        assert 'href="file:' not in inline.text() and "[本地文字](file:///note.txt)" in inline.text()
+        assert dialog.precautions_preview.text() == "使用指南。"
+        assert not opened
+        QTest.mouseClick(standalone, Qt.MouseButton.LeftButton, pos=QPoint(4, standalone.height() // 2))
+        assert opened == [page]
+        checker.release_notes = mirror_shortcuts
+        checker.changed.emit()
+        assert dialog.empty.isVisible() and dialog.scroll.isHidden()
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        qapp.processEvents()
 
 
 def test_update_dialog_reads_safe_text_and_recovers_between_states(checker, qapp):

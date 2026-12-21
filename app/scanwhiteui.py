@@ -1,10 +1,10 @@
 """Confirm proposed paper corners in synchronized, continuous before/after previews."""
+from app.i18n import tr, mark_text
 from app.themes import set_theme_style
 from collections import OrderedDict
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
-import tempfile
 
 from PIL import Image
 from PyQt6.QtCore import QObject, QPointF, QRunnable, QRectF, Qt, QThreadPool, QTimer, pyqtSignal
@@ -12,12 +12,13 @@ from PyQt6.QtGui import QColor, QImage, QPen, QPolygonF, QRegion
 from PyQt6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
     QGridLayout, QHBoxLayout, QLabel, QMessageBox, QPushButton, QScrollArea, QSlider, QVBoxLayout, QWidget)
 
-from app.output import OperationCancelled, commit_file, stamp
+from app.output import OperationCancelled, commit_file, output_named_temp, stamp
 from app.pagepreviewlist import ScrollablePagePreview, draw_fitted_page
 from app.pagetoolsui import ClearComboBox, PageScope
 from app.pdfio import PdfError
 from app.progress import run_operation
-from app.scanwhite import FULL_PAGE, inset_region, prepare_whitening, recommend_paper, render_scan, valid_quad, whiten_image
+from app.scanwhite import (FULL_PAGE, SHOW_THROUGH_THRESHOLD, PreparedPrint, inset_region, prepare_whitening,
+                           recommend_paper, render_scan, valid_quad, whiten_image)
 
 
 def _pil(image):
@@ -32,29 +33,44 @@ def _qimage(image):
 
 
 class _Signals(QObject):
-    ready=pyqtSignal(int,int,object,object,str)
+    ready=pyqtSignal(int,int,object,object,str,object)
 
 
 class _Clean(QRunnable):
-    def __init__(self,token,row,image,quad,mode,strength,straighten,signals,cancel):
+    def __init__(self,token,row,image,quad,mode,strength,straighten,signals,cancel,store,ref,*,strong_cleanup):
         super().__init__()
+        self.store,self.ref=store,ref
         self.token,self.row,self.image,self.quad=token,row,image,quad
         self.mode,self.strength,self.signals,self.cancel=mode,strength,signals,cancel
         self.straighten=straighten
+        self.strong_cleanup=strong_cleanup
 
     def run(self):
         proposal,result,error=None,None,''
+        prepared=None
         try:
             image=_pil(self.image)
             proposal=recommend_paper(image,self.cancel.is_set) if self.quad is None else None
-            result=_qimage(whiten_image(image,mode=self.mode,strength=self.strength,
-                quad=self.quad if self.quad is not None else proposal.quad,
-                straighten=self.straighten,cancel=self.cancel.is_set))
+            # A thin pencil stroke can disappear if it is downsampled before
+            # classification. Use the export pixels for this mode only.
+            preview_size=None
+            if self.mode=='bw' and (self.strong_cleanup or self.strength>SHOW_THROUGH_THRESHOLD):
+                preview_size=image.size
+                image,_=render_scan(self.store,self.ref,self.cancel.is_set)
+            quad=self.quad if self.quad is not None else proposal.quad
+            cleaned=whiten_image(image,mode=self.mode,strength=self.strength,quad=quad,
+                straighten=self.straighten,strong_cleanup=self.strong_cleanup,cancel=self.cancel.is_set)
+            if preview_size:
+                if self.strong_cleanup and not self.cancel.is_set():
+                    prepared=PreparedPrint.encode(self.store,self.ref,quad,self.strength,
+                                                  self.straighten,image,cleaned)
+                cleaned.thumbnail(preview_size,Image.Resampling.LANCZOS)
+            result=_qimage(cleaned)
         except OperationCancelled:
             pass
         except Exception as exc:
             error=str(exc)
-        self.signals.ready.emit(self.token,self.row,proposal,result,error)
+        self.signals.ready.emit(self.token,self.row,proposal,result,error,prepared)
 
 
 class PaperPreview(ScrollablePagePreview):
@@ -73,7 +89,7 @@ class PaperPreview(ScrollablePagePreview):
         self.render_when_hidden=True
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
-        self.setAccessibleName('原页和纸张范围：拖动四角或框选；选中角点后可用方向键微调，Shift 加速')
+        self.setAccessibleName(tr('原页和纸张范围：拖动四角或框选；选中角点后可用方向键微调，Shift 加速'))
 
     def image_key(self,row):
         width,height=self.store.page_size(self.pages[row])
@@ -196,14 +212,15 @@ class PaperPreview(ScrollablePagePreview):
         super().leaveEvent(event)
 
     def keyPressEvent(self,event):
-        directions={Qt.Key.Key_Left:(-1,0),Qt.Key.Key_Right:(1,0),Qt.Key.Key_Up:(0,-1),Qt.Key.Key_Down:(0,1)}
-        if self.editing and self.selected_handle is not None and event.key() in directions:
+        from app.shortcuts import nudge_for
+        delta=nudge_for(self,'whitening',event) if self.editing and self.selected_handle is not None else None
+        if delta is not None:
             row,corner=self.selected_handle
             if row in self.rows:
                 area=self.area(self.page_model.index(self.rows.index(row)))
-                dx,dy=directions[event.key()];step=10 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1
+                dx,dy=delta
                 old=self.regions.get(row,FULL_PAGE);x,y=old[corner]
-                point=(max(0,min(1,x+dx*step/area.width())),max(0,min(1,y+dy*step/area.height())))
+                point=(max(0,min(1,x+dx/area.width())),max(0,min(1,y+dy/area.height())))
                 new=tuple(point if i==corner else value for i,value in enumerate(old))
                 if valid_quad(new):
                     self.regions[row]=new;self.update_edges(row,area,old,new,corner)
@@ -217,11 +234,12 @@ class WhiteningDialog(QDialog):
         super().__init__(host)
         self.host,self.pages=host,tuple(host.ws.pages)
         self.results,self.proposals,self.manual=OrderedDict(),{},{}
+        self.prepared=OrderedDict()
         self.reviewed=set()
         self.generation,self.busy,self.closed=0,False,False
         self.coordinate_valid=True
         self.cancel=Event()
-        self.setWindowTitle('扫描件增强')
+        self.setWindowTitle(tr('扫描件增强'))
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint,True)
         screen=host.screen().availableGeometry()
         self.resize(min(1500,round(screen.width()*.94)),round(screen.height()*.92))
@@ -231,36 +249,45 @@ class WhiteningDialog(QDialog):
         body=QHBoxLayout();body.setSpacing(14)
         panel=QWidget();panel.setFixedWidth(235)
         controls=QVBoxLayout(panel);controls.setContentsMargins(0,0,0,0);controls.setSpacing(10)
-        heading=QLabel('扫描件增强');set_theme_style(heading, 'font-size: 20px; font-weight: 600;')
+        heading=QLabel(tr('扫描件增强'));set_theme_style(heading, 'font-size: 20px; font-weight: 600;')
         controls.addWidget(heading)
-        controls.addWidget(QLabel('效果'))
+        controls.addWidget(QLabel(tr('效果')))
         self.mode=ClearComboBox()
-        self.mode.addItem('保留彩色','color');self.mode.addItem('黑白打印','bw')
-        self.mode.setAccessibleName('增强效果')
-        self.mode.setToolTip('去除灰底与阴影，保留文字、彩章和笔迹；黑白打印保留浅灰笔迹。')
+        self.mode.addItem(tr('保留彩色'),'color');self.mode.addItem(tr('黑白打印'),'bw')
+        self.mode.setAccessibleName(tr('增强效果'))
+        self.mode_hint=tr('去除灰底与阴影，保留文字、彩章和笔迹；黑白打印保留浅灰笔迹。')
+        self.mode.setToolTip(self.mode_hint)
         controls.addWidget(self.mode)
-        controls.addWidget(QLabel('处理范围'))
+        controls.addWidget(QLabel(tr('处理范围')))
         self.scope=PageScope(self.pages,host.ws.target_indices())
         controls.addWidget(self.scope)
-        self.straighten=QCheckBox('自动拉正')
+        self.straighten=QCheckBox(tr('自动拉正'))
         self.straighten.setChecked(True)
-        self.straighten.setToolTip('根据检测到的文字行与横线校正局部倾斜，文字不足时保留原状；请核对效果。')
+        self.straighten.setToolTip(tr('根据检测到的文字行与横线校正局部倾斜，文字不足时保留原状；请核对效果。'))
         controls.addWidget(self.straighten)
-        self.advanced=QPushButton('更多调整');self.advanced.setCheckable(True)
+        self.strong_cleanup=QCheckBox(tr('强力去透印'))
+        self.cleanup_hint=QLabel(tr('适合印刷件。浅色正文和铅笔字也可能被去掉，请对比原图。'))
+        self.cleanup_hint.setWordWrap(True)
+        self.strong_cleanup.setToolTip(self.cleanup_hint.text())
+        self.strong_cleanup.setAccessibleDescription(self.cleanup_hint.text())
+        self.strong_cleanup.hide();self.cleanup_hint.hide()
+        controls.addWidget(self.strong_cleanup)
+        controls.addWidget(self.cleanup_hint)
+        self.advanced=QPushButton(tr('更多调整'));self.advanced.setCheckable(True)
         controls.addWidget(self.advanced)
         self.strength_panel=QWidget();advanced=QVBoxLayout(self.strength_panel)
         advanced.setContentsMargins(0,0,0,0);advanced.setSpacing(8)
-        advanced.addWidget(QLabel('去底色强度'))
+        advanced.addWidget(QLabel(tr('去底色强度')))
         self.strength=QSlider(Qt.Orientation.Horizontal)
         self.strength.setRange(0,100);self.strength.setValue(45)
-        self.strength.setAccessibleName('去底色强度')
-        self.strength.setToolTip('越强去除的浅色越多，请核对铅笔等浅色笔迹。')
+        self.strength.setAccessibleName(tr('去底色强度'))
+        self.strength.setToolTip(tr('越强去除的浅色越多，请核对铅笔等浅色笔迹。'))
         advanced.addWidget(self.strength)
-        self.detect=QPushButton('重新识别纸边');self.whole=QPushButton('保留整页')
-        self.trim=QPushButton('向内裁一点')
-        self.trim.setToolTip('四边向内收约 0.5%，可在原图中继续调整。')
+        self.detect=QPushButton(tr('重新识别纸边'));self.whole=QPushButton(tr('保留整页'))
+        self.trim=QPushButton(tr('向内裁一点'))
+        self.trim.setToolTip(tr('四边向内收约 0.5%，可在原图中继续调整。'))
         for button in (self.detect,self.whole,self.trim):advanced.addWidget(button)
-        self.coordinates=QPushButton('四角坐标');self.coordinates.setCheckable(True)
+        self.coordinates=QPushButton(tr('四角坐标'));self.coordinates.setCheckable(True)
         advanced.addWidget(self.coordinates)
         self.coordinate_panel=QWidget();grid=QGridLayout(self.coordinate_panel)
         grid.setContentsMargins(0,0,0,0);self.corner_inputs=[]
@@ -271,32 +298,32 @@ class WhiteningDialog(QDialog):
                 spin.setKeyboardTracking(False)
                 spin.setMaximumWidth(86)
                 set_theme_style(spin, 'QDoubleSpinBox {padding: 4px 3px; min-height: 28px;}')
-                spin.setAccessibleName(name+axis+'位置');spin.valueChanged.connect(self.coordinate_changed)
+                spin.setAccessibleName(name+axis+tr('位置'));spin.valueChanged.connect(self.coordinate_changed)
                 grid.addWidget(spin,i,j+1);pair.append(spin)
             self.corner_inputs.append(pair)
         self.coordinate_panel.hide();self.coordinates.toggled.connect(self.coordinate_panel.setVisible)
         advanced.addWidget(self.coordinate_panel)
         self.strength_panel.hide();self.advanced.toggled.connect(self.strength_panel.setVisible)
         controls.addWidget(self.strength_panel);controls.addStretch()
-        self.help_button=QPushButton('处理说明');self.help_button.clicked.connect(self.show_help)
+        self.help_button=QPushButton(tr('处理说明'));self.help_button.clicked.connect(self.show_help)
         controls.addWidget(self.help_button)
         sidebar=QScrollArea();sidebar.setWidgetResizable(True);sidebar.setFrameShape(QScrollArea.Shape.NoFrame)
         sidebar.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         sidebar.setFixedWidth(250);sidebar.setWidget(panel)
         body.addWidget(sidebar)
         canvas=QVBoxLayout();toolbar=QHBoxLayout()
-        self.status=QLabel('正在生成预览…');self.status.setWordWrap(True)
+        self.status=QLabel(tr('正在生成预览…'));self.status.setWordWrap(True)
         toolbar.addWidget(self.status,1)
-        self.compare=QPushButton('原图对比');self.compare.setCheckable(True)
-        self.crop_button=QPushButton('调整纸边');self.crop_button.setCheckable(True)
-        self.detail=QPushButton('放大检查');self.detail.setCheckable(True)
+        self.compare=QPushButton(tr('原图对比'));self.compare.setCheckable(True)
+        self.crop_button=QPushButton(tr('调整纸边'));self.crop_button.setCheckable(True)
+        self.detail=QPushButton(tr('放大检查'));self.detail.setCheckable(True)
         for button in (self.compare,self.crop_button,self.detail):toolbar.addWidget(button)
         canvas.addLayout(toolbar)
         preview_layout=QHBoxLayout()
         self.original_box=QWidget();before=QVBoxLayout(self.original_box);before.setContentsMargins(0,0,0,0)
-        before.addWidget(QLabel('原图'))
+        before.addWidget(QLabel(tr('原图')))
         self.cleaned_box=QWidget();after=QVBoxLayout(self.cleaned_box);after.setContentsMargins(0,0,0,0)
-        after.addWidget(QLabel('增强效果'))
+        after.addWidget(QLabel(tr('增强效果')))
         self.original=PaperPreview(host.store,self.pages,draw_content=self.draw_original)
         self.cleaned=ScrollablePagePreview(host.store,self.pages,draw_content=self.draw_cleaned,
             paper_size=lambda row:self.result_paper_size(row))
@@ -318,16 +345,16 @@ class WhiteningDialog(QDialog):
         self.detail.toggled.connect(self.preview_scale_changed)
         body.addLayout(canvas,1);layout.addLayout(body,1)
         footer=QHBoxLayout()
-        self.save_image=QPushButton('导出当前页 PNG');self.save_image.clicked.connect(self.export_image)
+        self.save_image=QPushButton(tr('导出当前页 PNG'));self.save_image.clicked.connect(self.export_image)
         footer.addWidget(self.save_image)
-        warning=QLabel('增强页转为图片，文字层不保留；原件保留，可撤销。')
+        warning=QLabel(tr('增强页转为图片，文字层不保留；原件保留，可撤销。'))
         warning.setWordWrap(True);set_theme_style(warning, 'color: #5d6f68; font-size: 12px;')
         footer.addWidget(warning,1)
         self.buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
         apply=self.buttons.button(QDialogButtonBox.StandardButton.Ok)
-        apply.setText('应用到文档');apply.setDefault(True)
+        apply.setText(tr('应用到文档'));apply.setDefault(True)
         set_theme_style(apply, 'QPushButton {background: #0f766e; color: white; border-color: #0f766e; font-weight: 600;} QPushButton:disabled {background: #dbe7e0; color: #7e9187;}')
-        self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText('取消')
+        self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(tr('取消'))
         self.buttons.accepted.connect(self.accept);self.buttons.rejected.connect(self.reject)
         footer.addWidget(self.buttons);layout.addLayout(footer)
         self.signals=_Signals(); self.signals.ready.connect(self.finished_preview)
@@ -338,7 +365,8 @@ class WhiteningDialog(QDialog):
         self.detect.clicked.connect(self.redetect)
         self.whole.clicked.connect(lambda:self.region_changed(self.current_row(),FULL_PAGE))
         self.trim.clicked.connect(self.trim_region)
-        self.mode.currentIndexChanged.connect(self.invalidate)
+        self.mode.currentIndexChanged.connect(self.cleanup_changed)
+        self.strong_cleanup.toggled.connect(self.cleanup_changed)
         self.strength.valueChanged.connect(self.invalidate)
         self.straighten.toggled.connect(self.invalidate)
         self.scope.mode.currentIndexChanged.connect(self.reset_rows)
@@ -354,11 +382,11 @@ class WhiteningDialog(QDialog):
         return (image.width(),image.height()) if image is not None else self.host.store.page_size(self.pages[row])
 
     def show_help(self):
-        QMessageBox.information(self,'扫描件增强说明',
-            '适用于扫描 PDF 和拍照文档。先选择效果，再核对预览并应用。\n\n'
+        QMessageBox.information(self,tr('扫描件增强说明'),
+            self.host.shortcut_manager.describe(mark_text('适用于扫描 PDF 和拍照文档。先选择效果，再核对预览并应用。\n\n'
             '纸边不合适时点“调整纸边”，拖动四角或重新框选。整页模式滚轮换页；放大后滚动检查细节。\n\n'
             '未确认的页面保留整页范围。增强页转为图片，文字层与交互信息不保留；含批注、链接或表单的页不会直接处理。\n\n'
-            '原件保留，应用后可 Ctrl+Z 撤销，保存时另存 PDF。')
+            '原件保留，应用后可 Ctrl+Z 撤销，保存时另存 PDF。')))
 
     def preview_mode_changed(self,*_):
         row=self.current_row()
@@ -366,11 +394,11 @@ class WhiteningDialog(QDialog):
         self.original.editing=editing
         self.original_box.setVisible(editing or self.compare.isChecked())
         self.cleaned_box.setVisible(not editing)
-        self.crop_button.setText('完成裁纸' if editing else '调整纸边')
+        self.crop_button.setText(tr('完成裁纸') if editing else tr('调整纸边'))
         self.original.setCursor(Qt.CursorShape.CrossCursor if editing else Qt.CursorShape.ArrowCursor)
         if editing:
             self.cancel.set();self.cancel=Event();self.generation+=1;self.pump.stop()
-            self.status.setText('拖动四角，或框选纸张')
+            self.status.setText(tr('拖动四角，或框选纸张'))
         else:
             self.schedule()
         self.update_buttons()
@@ -379,7 +407,7 @@ class WhiteningDialog(QDialog):
     def update_buttons(self):
         editing=self.crop_button.isChecked()
         button=self.buttons.button(QDialogButtonBox.StandardButton.Ok)
-        button.setText('完成裁纸' if editing else '应用到文档')
+        button.setText(tr('完成裁纸') if editing else tr('应用到文档'))
         button.setEnabled(self.coordinate_valid and bool(self.original.rows)
                           and (editing or any(value is not None for value in self.results.values())))
         self.save_image.setEnabled(not editing and self.results.get(self.current_row()) is not None and self.coordinate_valid)
@@ -408,7 +436,7 @@ class WhiteningDialog(QDialog):
                 preview.set_fit_page(not self.detail.isChecked())
         finally:
             for bar,value in zip(bars,blocked):bar.blockSignals(value)
-        self.detail.setText('整页显示' if self.detail.isChecked() else '放大检查')
+        self.detail.setText(tr('整页显示') if self.detail.isChecked() else tr('放大检查'))
         self.restore_preview_row(row)
 
     def sync_preview_scroll(self,source,target):
@@ -451,8 +479,17 @@ class WhiteningDialog(QDialog):
 
     def invalidate(self,*_):
         self.cancel.set(); self.cancel=Event(); self.generation+=1
+        self.prepared.clear()
         self.results.clear(); self.schedule(); self.cleaned.refresh_pages()
         self.update_buttons()
+
+    def cleanup_changed(self,*_):
+        bw=self.mode.currentData()=='bw'
+        self.strong_cleanup.setVisible(bw)
+        active=bw and self.strong_cleanup.isChecked()
+        self.cleanup_hint.setVisible(active)
+        self.mode.setToolTip(self.cleanup_hint.text() if active else self.mode_hint)
+        self.invalidate()
 
     def schedule(self,*_):
         if not self.closed and not self.crop_button.isChecked():
@@ -503,7 +540,7 @@ class WhiteningDialog(QDialog):
             self.coordinate_valid=False
             self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
             self.save_image.setEnabled(False)
-            self.status.setText('四角范围无效，请按左上、右上、右下、左下调整。')
+            self.status.setText(tr('四角范围无效，请按左上、右上、右下、左下调整。'))
 
     def process_next(self):
         if self.closed or self.busy or not self.isVisible() or self.crop_button.isChecked():
@@ -514,13 +551,14 @@ class WhiteningDialog(QDialog):
             if image is None or row in self.results:
                 continue
             self.busy=True
-            self.status.setText(f'正在生成第 {row+1} 页推荐范围和效果…')
+            self.status.setText(tr('正在生成第 {p0} 页推荐范围和效果…', p0=f'{row + 1}'))
             quad=self.manual.get(row,self.proposals[row].quad if row in self.proposals else None)
             QThreadPool.globalInstance().start(_Clean(self.generation,row,image.copy(),quad,
-                self.mode.currentData(),self.strength.value(),self.straighten.isChecked(),self.signals,self.cancel))
+                self.mode.currentData(),self.strength.value(),self.straighten.isChecked(),self.signals,self.cancel,
+                self.host.store,self.pages[row],strong_cleanup=self.strong_cleanup.isChecked()))
             return
 
-    def finished_preview(self,token,row,proposal,image,error):
+    def finished_preview(self,token,row,proposal,image,error,prepared=None):
         self.busy=False
         if self.closed:
             return
@@ -532,6 +570,11 @@ class WhiteningDialog(QDialog):
                     self.proposals[row]=proposal
                     self.original.regions[row]=proposal.quad
                 self.results[row]=image
+                if prepared is not None:
+                    self.prepared[row]=prepared
+                    self.prepared.move_to_end(row)
+                    while len(self.prepared)>8 or sum(len(p.png) for p in self.prepared.values())>24*1024*1024:
+                        self.prepared.popitem(last=False)
                 if row==self.current_row():
                     self.reviewed.add(row)
                 while len(self.results)>4:
@@ -541,7 +584,7 @@ class WhiteningDialog(QDialog):
                 if row==self.current_row():
                     proposal=self.proposals.get(row)
                     message='纸边已调整' if row in self.manual else ('预览已更新' if proposal is not None and proposal.confidence else '保留整页')
-                    self.status.setText(f'第 {row+1} 页 · {message}')
+                    self.status.setText(tr('第 {p0} 页 · {p1}', p0=f'{row + 1}', p1=f'{message}'))
             self.update_buttons()
             self.original.refresh_pages(); self.cleaned.refresh_pages(layout=not self.cleaned.fit_page)
         self.schedule()
@@ -580,30 +623,39 @@ class WhiteningDialog(QDialog):
         if row is None or self.results.get(row) is None:
             return
         ref=self.pages[row]
-        dest,_=QFileDialog.getSaveFileName(self,'增强图片另存为',str(Path(ref.source_path).with_name(Path(ref.source_path).stem+'_增强.png')),'PNG (*.png)')
+        dest,_=QFileDialog.getSaveFileName(self,tr('增强图片另存为'),str(Path(ref.source_path).with_name(Path(ref.source_path).stem+tr('_增强.png'))),'PNG (*.png)')
         if not dest:
             return
         if self.host.store.is_source_destination(dest):
-            QMessageBox.warning(self,'请另存副本','不能覆盖已打开的原图或 PDF。'); return
+            QMessageBox.warning(self,tr('请另存副本'),tr('不能覆盖已打开的原图或 PDF。')); return
         expected=stamp(dest)
         mode,strength,quad=self.mode.currentData(),self.strength.value(),self.regions()[row]
         straighten=self.straighten.isChecked()
+        strong_cleanup=self.strong_cleanup.isChecked()
+        cached=self.prepared.get(row) if mode=='bw' and strong_cleanup else None
         def work(progress,cancel):
-            image,_=render_scan(self.host.store,ref,cancel)
-            result=whiten_image(image,mode=mode,strength=strength,quad=quad,straighten=straighten,cancel=cancel)
-            with tempfile.NamedTemporaryFile(suffix='.png',dir=Path(dest).parent,delete=False) as handle:
+            reuse=cached and cached.matches(self.host.store,ref,quad,strength,straighten)
+            if not reuse:
+                image,_=render_scan(self.host.store,ref,cancel)
+                result=whiten_image(image,mode=mode,strength=strength,quad=quad,straighten=straighten,
+                                    strong_cleanup=strong_cleanup,cancel=cancel)
+            with output_named_temp(Path(dest).parent, suffix='.png', delete=False, cancel=cancel) as handle:
                 temporary=Path(handle.name)
             try:
-                result.save(temporary,format='PNG'); commit_file(temporary,dest,expected,cancel=cancel)
+                if reuse:
+                    temporary.write_bytes(cached.png)
+                else:
+                    result.save(temporary,format='PNG')
+                commit_file(temporary,dest,expected,cancel=cancel)
             finally:
                 temporary.unlink(missing_ok=True)
         try:
             run_operation(self,'导出增强图片',work,cancellable=True)
-            self.status.setText('已另存完整清晰度的 PNG：'+Path(dest).name)
+            self.status.setText(tr('已另存完整清晰度的 PNG：')+Path(dest).name)
         except OperationCancelled:
-            self.status.setText('已取消另存，原件保留。')
+            self.status.setText(tr('已取消另存，原件保留。'))
         except (ValueError,PdfError,OSError) as exc:
-            QMessageBox.warning(self,'无法另存图片',str(exc))
+            QMessageBox.warning(self,tr('无法另存图片'),str(exc))
 
     def done(self,result):
         self.closed=True; self.cancel.set(); self.pump.stop()
@@ -621,13 +673,16 @@ def open_whitening(host):
     indices,regions=dialog.scope.indices(),dialog.regions()
     mode,strength=dialog.mode.currentData(),dialog.strength.value()
     straighten=dialog.straighten.isChecked()
+    strong_cleanup=dialog.strong_cleanup.isChecked()
+    prepared=dialog.prepared.copy()
     outline_snapshot=host.ws.outline
     dialog.deleteLater()
     try:
         def work(progress,cancel):
             outline=outline_snapshot if outline_snapshot is not None else host.store.outline_entries(before)
             changes=prepare_whitening(host.store,before,indices,mode=mode,strength=strength,
-                regions=regions,straighten=straighten,progress=progress,cancel=cancel)
+                regions=regions,straighten=straighten,strong_cleanup=strong_cleanup,progress=progress,cancel=cancel,
+                prepared=prepared)
             changed_ids={ref.page_id for ref in changes.values()}
             # Crop/perspective changes invalidate old coordinates; keep the bookmark's page.
             outline=tuple(replace(entry,destination=tuple((key,value) for key,value in entry.destination if key!='to'))
@@ -638,10 +693,10 @@ def open_whitening(host):
             raise ValueError('工作区已改变，请重新操作。')
         host.ws.edit_pages(changes,'扫描件增强',as_copy=True,outline=outline)
         host.refresh()
-        host.statusBar().showMessage(f'已增强 {len(changes)} 页；Ctrl+Z 可撤销，保存时另存 PDF。',6500)
+        host.statusBar().showMessage(host.shortcut_manager.describe(tr('已增强 {p0} 页；Ctrl+Z 可撤销，保存时另存 PDF。', p0=f'{len(changes)}')),6500)
     except OperationCancelled:
-        host.statusBar().showMessage('已取消增强，页面未修改。',5000)
+        host.statusBar().showMessage(tr('已取消增强，页面未修改。'),5000)
         host._release_unused_docs()
     except (ValueError,PdfError,OSError) as exc:
-        QMessageBox.warning(host,'无法增强扫描件',str(exc))
+        QMessageBox.warning(host,tr('无法增强扫描件'),str(exc))
         host._release_unused_docs()

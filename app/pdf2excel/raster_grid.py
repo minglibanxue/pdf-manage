@@ -1,5 +1,6 @@
 """Find connected ruled grids in page pixels, independent of text and filenames."""
-from statistics import mean
+from collections import defaultdict
+from statistics import mean, median
 
 
 def _runs(data, minimum):
@@ -61,18 +62,99 @@ def _thin_segments(values):
     return result
 
 
-def raster_grid_lines(page):
-    """Return visible page-coordinate line pairs only for confirmed closed grids."""
+def _bridge_rule_gaps(rules, crossings, scale):
+    """Reconnect measured fragments without bridging a whole cell or table gutter."""
+    bands = []
+    for rule in sorted(rules):
+        if not bands or rule[0] - bands[-1][0][0] > 3:
+            bands.append([])
+        bands[-1].append(rule)
+    starts, ends = defaultdict(set), defaultdict(set)
+    for index, band in enumerate(bands):
+        for _, start, end in band:
+            for offset in range(-3, 4):
+                starts[start + offset].add(index)
+                ends[end + offset].add(index)
+    result = []
+    for band in bands:
+        band.sort(key=lambda rule: rule[1])
+        coordinate, first, end = band[0]
+        previous_start = first
+        for across, start, last in band[1:]:
+            gap = start - end
+            support = min(end - previous_start, last - start)
+            if 0 < gap <= min(16 * scale, support):
+                joints = [pos for pos, left, right in crossings
+                          if end - 3 <= pos <= start + 3 and left - 3 <= across <= right + 3]
+                # Two separate joints mark a missing cell edge or the borders
+                # of adjacent tables. Repeated facing endpoints can mark a
+                # gutter even when both facing borders have faded.
+                repeated_gap = len(ends[end] & starts[start]) >= 3
+                inside_joint = any(end + 3 < pos < start - 3 for pos in joints)
+                bridge = max(joints) - min(joints) <= 3 if joints else gap * 3 <= support
+                if bridge and (not repeated_gap or inside_joint):
+                    end, previous_start = last, start
+                    continue
+            result.append((coordinate, first, end))
+            coordinate, first, end = across, start, last
+            previous_start = start
+        result.append((coordinate, first, end))
+    return result
+
+
+def _regular_grid(hs, vs, ink, width, height, scale):
+    """Recover a slightly skewed rectangular form from long sides and ink on every row."""
+    top, bottom = min(h[0] for h in hs), max(h[0] for h in hs)
+    slack = max(3, min(8 * scale, (bottom - top) * .014))
+    xs = sorted(x for x, start, end in vs if start <= top + slack and end >= bottom - slack)
+    if len(xs) < 3:
+        return []
+    # An internal divider that stops part-way can indicate a genuinely merged header.
+    if any(end - start > (bottom - top) * .5 and min(abs(x - side) for side in xs) > slack
+           for x, start, end in vs):
+        return []
+    left, right = xs[0], xs[-1]
+    radius = max(2, round(min(7 * scale, (right - left) * .008)))
+    bands = []
+    for y, start, end in sorted(hs):
+        if end - start < (right - left) * .15:
+            continue
+        if not bands or y - bands[-1][0] > radius:
+            bands.append([])
+        bands[-1].append(y)
+    ys = []
+    for band in bands:
+        y = round(median(band))
+        strip = range(max(0, y - radius), min(height, y + radius + 1))
+        # Sample each column separately. A line missing across a merged cell
+        # must never be extended just because the rest of the row has a rule.
+        for x0, x1 in zip(xs, xs[1:]):
+            samples = [round(x0 + (x1 - x0) * (i + .5) / 24) for i in range(24)]
+            if sum(any(ink[row * width + x] for row in strip) for x in samples) < 14:
+                break
+        else:
+            ys.append(y)
+    if len(ys) < 5 or abs(ys[0] - top) > radius or abs(ys[-1] - bottom) > radius:
+        return []
+    gaps = [b - a for a, b in zip(ys, ys[1:])]
+    pitch = median(gaps)
+    if min(gaps) < max(2 * radius, pitch * .68) or max(gaps) > pitch * 1.35:
+        return []
+    return [((left, y), (right, y)) for y in ys] + [((x, ys[0]), (x, ys[-1])) for x in xs]
+
+
+def raster_grid_lines(page, *, incomplete=None, include_inline=False, horizontal_support=None):
+    """Return closed grids and optionally collect bounds of incomplete grids."""
     import pymupdf as p
-    if not page.get_images():
+    if not include_inline and not page.get_images():
         return []
     # Dense, large tables lose their thin rules when reduced to a 1600px page.
     scale = min(2, 3200 / max(page.rect.width, page.rect.height))
     pix = page.get_pixmap(matrix=p.Matrix(scale, scale), colorspace=p.csGRAY, alpha=False, annots=False)
-    return _grid_lines(pix, scale)
+    return _grid_lines(pix, scale, incomplete, horizontal_support=horizontal_support)
 
 
-def _grid_lines(pix, scale):
+def _grid_lines(pix, scale, incomplete=None, *, horizontal_support=None):
     """Recover rule fragments and supported outer edges from grayscale pixels."""
     width, height = pix.width, pix.height
     from PIL import Image,ImageChops,ImageFilter
@@ -91,11 +173,18 @@ def _grid_lines(pix, scale):
     minimum = max(20, min(width, height) // 35)
     horizontal = _thin_segments([(y, x0, x1) for y in range(height)
                                 for x0, x1 in _runs(dark[y * width:(y + 1) * width], minimum)])
+    if horizontal_support is not None:
+        horizontal_support.extend(((y + pix.y) / scale, (left + pix.x) / scale, (right + pix.x) / scale)
+                                  for y, left, right in horizontal if right - left >= 40 * scale)
     vertical = _thin_segments([(x, y0, y1) for x in range(width)
                               for y0, y1 in _runs(vertical_dark[x::width], minimum)])
     # Bound work for dense artwork; uncertain pages must not become fake tables.
-    if len(horizontal) * len(vertical) > 250000:
+    if not horizontal or not vertical or len(horizontal) * len(vertical) > 250000:
         return []
+    # Both directions must use measured crossings, without treating a bridge
+    # created in one direction as evidence for a bridge in the other.
+    horizontal, vertical = (_bridge_rule_gaps(horizontal, vertical, scale),
+                            _bridge_rule_gaps(vertical, horizontal, scale))
     edges = {}
     for h_index, (y, left, right) in enumerate(horizontal):
         for v_index, (x, top, bottom) in enumerate(vertical):
@@ -125,22 +214,26 @@ def _grid_lines(pix, scale):
         if right - left < 40 * scale or bottom - top < 32 * scale:
             continue
         # Outer horizontal/vertical rules separate the table from nearby prose.
-        if not all(any(abs(h[0] - y) <= 3 and h[1] <= left + 3 and h[2] >= right - 3 for h in hs)
-                   for y in (top, bottom)):
-            continue
-        borders = []
-        for x, endpoint in ((left, 1), (right, 2)):
-            if any(abs(v[0] - x) <= 3 and v[1] <= top + 3 and v[2] >= bottom - 3 for v in vs):
+        closed_rows = all(any(abs(h[0] - y) <= 3 and h[1] <= left + 3 and h[2] >= right - 3 for h in hs)
+                          for y in (top, bottom))
+        missing_sides = [(x, endpoint) for x, endpoint in ((left, 1), (right, 2))
+                         if not any(abs(v[0] - x) <= 3 and v[1] <= top + 3 and v[2] >= bottom - 3 for v in vs)]
+        # A faded side needs three aligned row endpoints as evidence.
+        if not closed_rows or any(sum(abs(h[endpoint] - x) <= 3 for h in hs) < 3 for x, endpoint in missing_sides):
+            regular = _regular_grid(hs, vs, dark, width, height, scale)
+            if regular:
+                output.extend([(((x0 + pix.x) / scale, (y0 + pix.y) / scale),
+                                ((x1 + pix.x) / scale, (y1 + pix.y) / scale))
+                               for (x0, y0), (x1, y1) in regular])
                 continue
-            # A clipped/faded side is supported only by at least three rules
-            # ending there, including the confirmed top and bottom rules.
-            if sum(abs(h[endpoint] - x) <= 3 for h in hs) < 3:
-                break
-            borders.append((x, top, bottom))
-        else:
-            output.extend([(((start + pix.x) / scale, (y + pix.y) / scale),
-                            ((end + pix.x) / scale, (y + pix.y) / scale)) for y, start, end in hs])
-            output.extend([(((x + pix.x) / scale, (max(start, top) + pix.y) / scale),
-                            ((x + pix.x) / scale, (min(end, bottom) + pix.y) / scale))
-                           for x, start, end in vs + borders])
+            if incomplete is not None:
+                incomplete.append(((left + pix.x) / scale, (top + pix.y) / scale,
+                                   (right + pix.x) / scale, (bottom + pix.y) / scale))
+            continue
+        borders = [(x, top, bottom) for x, _ in missing_sides]
+        output.extend([(((start + pix.x) / scale, (y + pix.y) / scale),
+                        ((end + pix.x) / scale, (y + pix.y) / scale)) for y, start, end in hs])
+        output.extend([(((x + pix.x) / scale, (max(start, top) + pix.y) / scale),
+                        ((x + pix.x) / scale, (min(end, bottom) + pix.y) / scale))
+                       for x, start, end in vs + borders])
     return output

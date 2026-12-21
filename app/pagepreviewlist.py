@@ -1,4 +1,5 @@
 """Continuous page previews: one background render at a time, bounded cache."""
+from app.i18n import tr
 from app.themes import PAPER_HINT_COLOR, set_theme_style, ui_color
 from collections import OrderedDict
 from threading import Event
@@ -26,21 +27,23 @@ def draw_fitted_page(painter, rectangle, image, angle=0):
     painter.restore()
 
 
-class _Signals(QObject):
+class PreviewSignals(QObject):
     ready = pyqtSignal(tuple, object, str)
 
 
-class _Render(QRunnable):
-    def __init__(self, store, ref, width, key, signals, cancel):
+class PreviewRender(QRunnable):
+    def __init__(self, store, ref, width, key, signals, cancel, render_image):
         super().__init__()
         self.store, self.ref, self.width = store, ref, width
         self.key, self.signals, self.cancel = key, signals, cancel
+        self.render_image = render_image
 
     def run(self):
         image, error = None, ''
         try:
             if not self.cancel.is_set():
-                image = self.store.render_qimage(self.ref, self.width)
+                image = (self.render_image(self.ref, self.width, self.cancel.is_set) if self.render_image
+                         else self.store.render_qimage(self.ref, self.width))
         except Exception as exc:
             error = str(exc)
         if self.cancel.is_set():
@@ -62,7 +65,9 @@ class _Pages(QAbstractListModel):
         if not index.isValid():
             return None
         if role == Qt.ItemDataRole.DisplayRole:
-            return f'第 {self.view.rows[index.row()] + 1} 页'
+            if self.view.page_caption:
+                return self.view.page_caption(self.view.rows[index.row()])
+            return tr('第 {p0} 页', p0=self.view.rows[index.row()] + 1)
         if role == Qt.ItemDataRole.SizeHintRole:
             return self.view.item_size(index.row())
 
@@ -74,8 +79,11 @@ class _Paper(QStyledItemDelegate):
         area = view.paper_rect(source_row,option.rect)
         painter.save()
         painter.setPen(QColor(ui_color('#53635B')))
-        painter.drawText(option.rect.adjusted(18, 2, -18, 0), Qt.AlignmentFlag.AlignTop,
-                         f'第 {source_row + 1} 页 · {index.row() + 1} / {len(view.rows)}')
+        caption = (view.page_caption(source_row) if view.page_caption else
+                   tr('第 {p0} 页', p0=source_row + 1) + f' · {index.row() + 1} / {len(view.rows)}')
+        header = option.rect.adjusted(18, 2, -18, 0)
+        painter.drawText(header, Qt.AlignmentFlag.AlignTop,
+                         painter.fontMetrics().elidedText(caption, Qt.TextElideMode.ElideMiddle, header.width()))
         painter.fillRect(area, QColor('white'))
         key = view.image_key(source_row)
         image = view.images.get(key)
@@ -87,7 +95,7 @@ class _Paper(QStyledItemDelegate):
                 draw_fitted_page(painter, area, image)
         else:
             painter.setPen(QColor(PAPER_HINT_COLOR))
-            message = view.errors.get(key, '正在准备页面…')
+            message = view.errors.get(key, tr('正在准备页面…'))
             painter.drawText(area.adjusted(16, 16, -16, -16),
                              Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, message)
             if key not in view.errors:
@@ -101,11 +109,13 @@ class ScrollablePagePreview(QListView):
     page_changed = pyqtSignal(int)
     image_ready = pyqtSignal(int)
 
-    def __init__(self, store, pages, parent=None, *, paper_size=None, draw_content=None):
+    def __init__(self, store, pages, parent=None, *, paper_size=None, draw_content=None, page_caption=None, render_image=None):
         super().__init__(parent)
         self.store, self.pages = store, pages
         self.paper_size = paper_size or (lambda row: store.page_size(pages[row]))
         self.draw_content = draw_content
+        self.page_caption = page_caption
+        self.render_image = render_image
         self.fit_page = False
         self.max_paper_width = 520
         self.render_when_hidden = False
@@ -115,7 +125,7 @@ class ScrollablePagePreview(QListView):
         self.generation, self.busy, self.closed = 0, False, False
         self.cancel = Event()
         self.current_source_row = None
-        self.signals = _Signals()
+        self.signals = PreviewSignals()
         self.signals.ready.connect(self.rendered)
         self.pump = QTimer(self)
         self.pump.setSingleShot(True)
@@ -131,13 +141,13 @@ class ScrollablePagePreview(QListView):
         self.setSpacing(0)
         self.setMinimumSize(330, 320)
         set_theme_style(self, 'QListView { background: #EAF0EB; border: 1px solid #D5DFD6; border-radius: 8px; }')
-        self.setAccessibleName('连续页面预览，滚轮查看上下页')
+        self.setAccessibleName(tr('连续页面预览，滚轮查看上下页'))
         self.verticalScrollBar().setSingleStep(55)
         self.verticalScrollBar().valueChanged.connect(self.schedule)
 
-    def set_rows(self, rows, remove_group=''):
+    def set_rows(self, rows, remove_group='', *, force=False):
         rows = list(rows)
-        if rows == self.rows and remove_group == self.remove_group:
+        if not force and rows == self.rows and remove_group == self.remove_group:
             return
         self.cancel.set()
         self.cancel = Event()
@@ -229,9 +239,13 @@ class ScrollablePagePreview(QListView):
             ref = self.pages[row]
             if self.remove_group:
                 ref = ref.edited(PageEdit('seam_remove', annotation_id=self.remove_group))
-            self.busy = True
-            QThreadPool.globalInstance().start(_Render(self.store, ref, key[2], key, self.signals, self.cancel))
+            self.request_image(ref, key)
             return
+
+    def request_image(self, ref, key, render_image=None):
+        self.busy = True
+        QThreadPool.globalInstance().start(PreviewRender(self.store, ref, key[2], key, self.signals, self.cancel,
+                                                        render_image or self.render_image))
 
     def rendered(self, key, image, error):
         self.busy = False

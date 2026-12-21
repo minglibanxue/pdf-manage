@@ -1,20 +1,22 @@
 from __future__ import annotations
 from typing import Callable
 import os
-import tempfile
 from zipfile import ZipFile, ZIP_DEFLATED
 import pymupdf
 from openpyxl.writer.excel import ExcelWriter
-from app.output import OperationCancelled, commit_file, stamp
+from app.output import OperationCancelled, commit_file, output_mkstemp, require_writable_directory, stamp
 from app.pdf2excel.models import TableModel, ConversionResult
 from app.pdf2excel.analyzer import analyze_page, extract_spans, extract_drawings
-from app.pdf2excel.detector import detect_tables
+from app.pdf2excel.detector import detect_tables, editable_table_grid
+from app.ocr.export_input import page_has_ocr_text
 from app.pdf2excel.page_merger import merge_cross_page_tables
+from app.pdf2excel.preflight import is_blank_raster
 from app.pdf2excel.excel_builder import build_workbook
 from app.pdf2excel.quality import assess_conversion, QualityReport
 
 ProgressCallback = Callable[[int, int, str], None]  # (current_page, total_pages, status_msg)
 CancelCheck = Callable[[], bool]
+_TARGET_UNCONFIRMED = object()
 
 
 class _CancellableOutput:
@@ -43,19 +45,36 @@ def convert_pdf_to_excel(
     *,
     merge_tables: bool = False,
     include_all_content: bool = False,
+    content_mode: str | None = None,
+    expected_target=_TARGET_UNCONFIRMED,
+    expected_source=None,
 ) -> tuple[ConversionResult, QualityReport]:
     """
     转换电子版 PDF 为 Excel (XLSX) 格式的主入口。
-    纯本地离线运行。默认仅提取表格；全部内容模式按原页保留正文、表格和图片。
+    editable 按实际行列导出文字和表格，layout 保留整页图文，tables 仅提取表格。
+    未指定 content_mode 时沿用原调用者的 include_all_content 选项。
     """
     def check_cancelled():
         if cancel_check and cancel_check():
             raise InterruptedError("转换过程已被用户取消。")
 
+    if content_mode is None:
+        content_mode = 'layout' if include_all_content else 'tables'
+    if content_mode not in ('editable', 'layout', 'tables'):
+        raise ValueError('不支持的 Excel 导出内容。')
+    editable_content = content_mode == 'editable'
+    include_all_content = content_mode != 'tables'
     check_cancelled()
     output_path = os.path.abspath(output_xlsx_path)
-    expected_target = stamp(output_path)
+    target_at_start = stamp(output_path)
+    if expected_target is _TARGET_UNCONFIRMED:
+        expected_target = target_at_start
+    elif target_at_start != expected_target:
+        raise OSError('目标文件在处理期间发生变化，未覆盖，请重新选择输出文件。')
     original_source = stamp(pdf_path)
+    if expected_source is not None and original_source != expected_source:
+        raise OSError('源 PDF 在检查后发生变化，请重新打开后再转换。')
+    require_writable_directory(os.path.dirname(output_path) or '.', cancel=cancel_check)
     doc = pymupdf.open(pdf_path)
     total_pages = doc.page_count
     
@@ -77,7 +96,8 @@ def convert_pdf_to_excel(
                 check_cancelled()
                 if 0 <= page_idx < total_pages:
                     page = doc[page_idx]
-                    if page.first_annot and not page.get_text().strip() and page.get_images():
+                    if (page.first_annot and not page.get_text().strip() and page.get_images()
+                            and (not editable_content or not is_blank_raster(page))):
                         annotated_scans.add(page_idx)
             # This document is private to the conversion. Make visible text-box
             # appearances extractable, while keeping the source PDF untouched.
@@ -103,7 +123,12 @@ def convert_pdf_to_excel(
             page_analysis = analyze_page(page)
             if include_all_content:
                 from app.documentlayout import page_layout
-                if page_idx in annotated_scans or page_analysis.text_length == 0 and page_analysis.image_count:
+                raster_without_text = not page_analysis.text_length and page_analysis.image_count
+                if editable_content and raster_without_text and page_idx not in annotated_scans and is_blank_raster(page):
+                    layout, page_warnings = [], []
+                elif page_idx in annotated_scans or raster_without_text:
+                    if editable_content:
+                        raise ValueError(f"第 {page_idx + 1} 页没有可编辑的扫描正文。请先完成该页 OCR，再导出文字和表格。")
                     # Unrecognized scans still retain their appearance, with no invented OCR text.
                     from app.documentimages import export_image_scale
                     scale = export_image_scale(page.rect.width, page.rect.height, 1.25)
@@ -114,8 +139,11 @@ def convert_pdf_to_excel(
                     page_warnings = [f"第 {page_idx + 1} 页扫描正文没有可用文本层，已保留整页图片与可见批注；需要可编辑正文时请先 OCR。"]
                     if scale < 1.25:
                         page_warnings.append(f"第 {page_idx + 1} 页尺寸较大，图片已按像素预算降低分辨率，页面范围完整保留。")
+                elif editable_content:
+                    layout, page_warnings = page_layout(page, editable_text=True)
                 else:
-                    layout, page_warnings = page_layout(page, include_images=True, spatial=True)
+                    layout, page_warnings = page_layout(page, include_images=True, spatial=True, editable_text=True)
+                    layout = [item for item in layout if not item.get('image_text')]
                 check_cancelled()
                 warnings.extend(page_warnings)
                 tables = [item['table'] for item in layout if item['kind'] == 'table']
@@ -123,10 +151,10 @@ def convert_pdf_to_excel(
                     pages_with_tables += 1
                     all_tables.extend(tables)
                 content_pages.append(dict(page_no=page_idx + 1, width=page.cropbox.width,
-                                          height=page.cropbox.height, items=layout))
+                                          height=page.cropbox.height, items=layout, structured=bool(tables)))
                 continue
 
-            if not page_analysis.is_electronic:
+            if not page_analysis.is_electronic and not (page_analysis.text_length and page_has_ocr_text(page)):
                 pages_skipped += 1
                 warnings.append(f"第 {page_idx + 1} 页可能是扫描件，已跳过。")
                 continue
@@ -140,7 +168,7 @@ def convert_pdf_to_excel(
             check_cancelled()
             if tables:
                 pages_with_tables += 1
-                all_tables.extend(tables)
+                all_tables.extend(editable_table_grid(table) for table in tables)
             else:
                 warnings.append(f"第 {page_idx + 1} 页未检测到表格。")
                 
@@ -150,7 +178,7 @@ def convert_pdf_to_excel(
         check_cancelled()
         merged_tables = merge_cross_page_tables(all_tables) if merge_tables and not include_all_content else all_tables
         if merge_tables and include_all_content:
-            warnings.append("全部内容模式按页保留正文与表格位置，不合并跨页表格。")
+            warnings.append("已逐页导出正文与表格，未合并跨页表格。")
         
         result = ConversionResult(
             tables=merged_tables,
@@ -159,6 +187,7 @@ def convert_pdf_to_excel(
             pages_skipped=pages_skipped,
             warnings=warnings,
             include_all_content=include_all_content,
+            editable_content=editable_content,
             pages_exported=len(content_pages) if include_all_content else pages_with_tables,
             text_blocks_exported=sum(item['kind'] == 'text' for page in content_pages for item in page['items']),
             images_exported=sum(item['kind'] == 'image' for page in content_pages for item in page['items']),
@@ -173,12 +202,13 @@ def convert_pdf_to_excel(
                 progress_callback(0, 0, "正在生成 Excel 文件...")
             check_cancelled()
             wb = build_workbook(merged_tables, pages=content_pages if include_all_content else None,
-                                cancel=cancel_check)
+                                editable_content=editable_content, cancel=cancel_check)
             temp_path = None
             try:
                 check_cancelled()
-                fd, temp_path = tempfile.mkstemp(
-                    prefix=".pdf2excel-", suffix=".xlsx", dir=os.path.dirname(output_path)
+                fd, temp_path = output_mkstemp(
+                    os.path.dirname(output_path) or '.', prefix=".pdf2excel-", suffix=".xlsx",
+                    cancel=cancel_check,
                 )
                 os.close(fd)
                 with open(temp_path, 'w+b') as stream:

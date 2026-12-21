@@ -77,8 +77,8 @@ def main() -> None:
                                 for p in internal.rglob("*") if p.is_file()}
     assert any("qwindows.dll" in n for n in names)
     assert any("Qt6PrintSupport.dll" in n for n in names)
-    for required in ("qjpeg.dll", "qtiff.dll", "qwebp.dll", "_webp.", "pythoncom", "pywintypes", "win32job", "win32process",
-                     "Qt6Network.dll", "qschannelbackend.dll", "QtNetwork.pyd", "_imagingft"):
+    for required in ("qjpeg.dll", "qtiff.dll", "qwebp.dll", "_webp.", "pythoncom", "pywintypes", "win32cred", "win32crypt",
+                     "win32job", "win32process", "Qt6Network.dll", "qschannelbackend.dll", "QtNetwork.pyd", "_imagingft"):
         assert any(required in n for n in names), f"Missing conversion dependency: {required}"
     python_modules = archive.open_embedded_archive("PYZ.pyz").toc
     for required in ("app.wordconvert", "app.wordui", "app.imaging", "app.pdfsecurity", "app.pdfshell", "app.pdfworker",
@@ -89,9 +89,36 @@ def main() -> None:
                      "app.rasterpdf", "app.rasterui", "app.storage", "app.storageui", "app.updates", "markdown",
                      "app.imagecompress", "app.imagequick", "app.runtime", "app.contextmenus", "app.contextmenuui",
                      "app.themes", "app.updateui", "app.immersivereading", "app.signatureinfo", "app.signatureui",
+                     "app.quickstartui", "app.contributionui", "app.filesplitui",
                      "app.readingcache", "app.annotcrop", "app.annotcropui",
+                     "app.colorcleanup", "app.colorcleanupui", "app.replacementui",
+                     "app.translation.config", "app.translation.client", "app.translation.extractor",
+                     "app.translation.keystore", "app.translation.ui",
                      "PIL.WebPImagePlugin", "PIL.TiffImagePlugin"):
         assert required in python_modules, f"Missing module: {required}"
+    for filename in ('home.png', 'zoom.png', 'reading.png', 'arrange.png', 'sidebar.png', 'ocr-install.png', 'ocr-run.png',
+                     'crop-select.png', 'crop-place.png'):
+        relative = Path('app/assets/quickstart') / filename
+        captured = internal / relative
+        assert captured.is_file(), f'Missing operation-guide image: {relative}'
+        assert hashlib.sha256(captured.read_bytes()).digest() == hashlib.sha256((ROOT / relative).read_bytes()).digest(), (
+            f'Operation-guide image differs from the current source: {relative}')
+    overview = Path('docs/features.html')
+    assert (internal / overview).is_file(), f'Missing feature overview: {overview}'
+    assert (internal / overview).read_bytes() == (ROOT / overview).read_bytes(), (
+        'Feature overview differs from the current source')
+    from app.i18n import LANGUAGES
+    for language in LANGUAGES:
+        if language in ('auto', 'zh-CN'):
+            continue
+        relative = Path('app/locales') / f'{language}.json'
+        catalogue = internal / relative
+        assert catalogue.is_file(), f'Missing language catalogue: {relative}'
+        assert hashlib.sha256(catalogue.read_bytes()).digest() == hashlib.sha256((ROOT / relative).read_bytes()).digest(), (
+            f'Language catalogue differs from the current source: {relative}')
+        if language != 'en':
+            qt_name = 'qtbase_' + language.replace('-', '_') + '.qm'
+            assert (internal / 'PyQt6/Qt6/translations' / qt_name).is_file(), f'Missing Qt language: {qt_name}'
     assert any(n.startswith("win32com/shell/shell.") and n.endswith(".pyd") for n in names), "Missing native Shell extension"
     for unwanted in ("Qt6WebEngine", "Qt6Qml", "Qt6Quick", "numpy", "rapidocr", "onnxruntime", "cv2", "pandas", "lxml", "libssl", "libcrypto"):
         assert not any(unwanted.lower() in n.lower() for n in names), unwanted

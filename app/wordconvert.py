@@ -9,12 +9,12 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
+from itertools import count
 from pathlib import Path
 
-from app.output import OperationCancelled, check_cancel, commit_file, stamp
+from app.output import OperationCancelled, check_cancel, commit_file, output_tempdir, stamp
 
 WORD_SUFFIXES = {".doc", ".docx"}
 TIMEOUT_SECONDS = 180
@@ -74,8 +74,8 @@ def validate_pdf_for_word(source):
         safety = inspect_safety(doc, 0)
         if not safety.allows(pymupdf.PDF_PERM_COPY):
             raise ValueError("当前 PDF 不允许复制或导出内容。")
-        if safety.signature != "none":
-            raise ValueError("签名 PDF 请先明确制作可编辑副本，再转换为 Word。")
+        if safety.signature == 'unknown':
+            raise ValueError('无法确认数字签名结构，请先制作影像副本再导出。')
         if not doc.is_pdf or doc.page_count < 1:
             raise ValueError("源文件不是有效的 PDF。")
 
@@ -175,7 +175,8 @@ def _worker_command(folder):
     return [sys.executable, "-m", "app", "--word-worker", folder]
 
 
-def _convert_one(source, target, overwrite, progress, cancel, *, direction="word_to_pdf", pdf_mode="layout"):
+def _convert_one(source, target, overwrite, progress, cancel, *, direction="word_to_pdf", pdf_mode="auto",
+                 enhance_scan=False):
     from app.pdfio import PdfStore
 
     if stamp(target) is not None and not overwrite:
@@ -189,9 +190,10 @@ def _convert_one(source, target, overwrite, progress, cancel, *, direction="word
         validate_pdf_for_word(source)
         from app.ocr.word_export import convert_ocr_pdf_to_docx
         from app.ocr.export_input import needs_text_export
-        if pdf_mode == 'layout' or needs_text_export(source, cancel):
+        if pdf_mode != 'word' or needs_text_export(source, cancel):
             return convert_ocr_pdf_to_docx(source, target, overwrite, progress, cancel,
-                                           preserve_layout=pdf_mode == 'layout')
+                                           preserve_layout=pdf_mode == 'layout', editable_ocr=pdf_mode != 'layout',
+                                           reflow=pdf_mode == 'auto', enhance_scan=enhance_scan and pdf_mode == 'layout')
     else:
         PdfStore()._check_destination(target)
     if not word_available():
@@ -203,7 +205,7 @@ def _convert_one(source, target, overwrite, progress, cancel, *, direction="word
     process = None
     owned_word = None
     completed = None
-    with tempfile.TemporaryDirectory(prefix=".pageark-word-", dir=str(Path(target).parent)) as folder:
+    with output_tempdir(Path(target).parent, prefix=".pageark-word-", cancel=cancel) as folder:
         root = Path(folder)
         job_name = "PageArkWord-" + uuid.uuid4().hex
         _write_json(root / "request.json", dict(source=source, target=target, overwrite=overwrite,
@@ -284,28 +286,57 @@ def _convert_one(source, target, overwrite, progress, cancel, *, direction="word
             # Word exports into this directory; removal never touches the source document.
 
 
-def convert_batch(items, overwrite, progress, cancel, *, direction="word_to_pdf", pdf_mode="layout"):
+def _numbered_targets(target):
+    yield target
+    path = Path(target)
+    for number in count(1):
+        yield str(path.with_name(f"{path.stem}_{number}{path.suffix}"))
+
+
+def _path_key(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def convert_batch(items, overwrite, progress, cancel, *, direction="word_to_pdf", pdf_mode="auto",
+                  enhance_scan=False):
     if direction not in DIRECTIONS:
         raise ValueError("不支持的转换方向。")
-    if pdf_mode not in ('layout','word'):
+    if pdf_mode not in ('auto','layout','word'):
         raise ValueError('不支持的 Word 排版方式。')
     if direction == "word_to_pdf" and not word_available():
         raise RuntimeError("未检测到 Microsoft Word。请安装并完成首次启动后再转换。")
-    source_keys = {os.path.normcase(os.path.realpath(source)) for source, _ in items}
-    target_keys = [os.path.normcase(os.path.realpath(target)) for _, target in items]
-    if len(set(target_keys)) != len(target_keys) or source_keys.intersection(target_keys):
+    source_keys = {_path_key(source) for source, _ in items}
+    requested_keys = {_path_key(target) for _, target in items}
+    if source_keys.intersection(requested_keys) or (overwrite and len(requested_keys) != len(items)):
         raise ValueError("输出路径重复或覆盖源文件，请调整输出位置。")
+    used = set()
     results = []
     version = ""
     cancelled = False
-    for index, (source, target) in enumerate(items):
+    for index, (source, requested) in enumerate(items):
         if cancel():
             cancelled = True
             break
         def report(phase):
             progress(index, len(items), f"{Path(source).name} · {phase}")
         try:
-            state, message, word_version = _convert_one(source, target, overwrite, report, cancel, direction=direction, pdf_mode=pdf_mode)
+            candidates = (requested,) if overwrite else _numbered_targets(requested)
+            for target in candidates:
+                check_cancel(cancel)
+                key = _path_key(target)
+                if not overwrite and (os.path.lexists(target) or key in used or key in source_keys
+                                      or target != requested and key in requested_keys):
+                    continue
+                try:
+                    state, message, word_version = _convert_one(source, target, overwrite, report, cancel,
+                        direction=direction, pdf_mode=pdf_mode, enhance_scan=enhance_scan)
+                except FileExistsError:
+                    if overwrite or not os.path.lexists(target):
+                        raise
+                    continue
+                if overwrite or state != "skipped":
+                    used.add(key)
+                    break
         except OperationCancelled:
             state, message, word_version = "cancelled", "已取消", ""
         except Exception as exc:
@@ -318,6 +349,44 @@ def convert_batch(items, overwrite, progress, cancel, *, direction="word_to_pdf"
         results.append(dict(source=source, target=target, state=state, message=message))
         progress(index + 1, len(items), f"已处理 {index + 1} / {len(items)}")
     return results, cancelled or cancel(), version
+
+
+def _word_process_id(window, before_pids):
+    """Identify only the process that owns our hidden, disposable document."""
+    import pythoncom
+    import win32process
+
+    try:
+        hwnd = int(window.Hwnd or 0)
+    except (AttributeError, pythoncom.com_error):
+        hwnd = 0
+    if hwnd:
+        pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+        if pid and pid not in before_pids:
+            return pid
+    else:
+        # Word 2010 lacks Window.Hwnd. Mark only the unsaved bootstrap window.
+        # A new WINWORD process alone is not proof: the user may also open Word.
+        import win32gui
+
+        marker = "PageArk-" + uuid.uuid4().hex
+        window.Caption = marker
+        matches = set()
+
+        def identify(handle, _):
+            try:
+                if win32gui.GetClassName(handle) == "OpusApp":
+                    pid = win32process.GetWindowThreadProcessId(handle)[1]
+                    if pid and pid not in before_pids and marker in win32gui.GetWindowText(handle):
+                        matches.add(pid)
+            except win32gui.error:
+                pass  # A window may disappear during enumeration.
+            return True
+
+        win32gui.EnumWindows(identify, None)
+        if len(matches) == 1:
+            return matches.pop()
+    raise RuntimeError("无法确认这是独立 Word 进程，已停止；不会结束用户已打开的 Word。")
 
 
 def worker_main(folder):
@@ -371,11 +440,7 @@ def worker_main(folder):
         # timeout can still terminate only this task's process.
         phase("正在识别本次 Word 进程")
         bootstrap = word.Documents.Add(Visible=False)
-        hwnd = int(bootstrap.Windows.Item(1).Hwnd)
-        pid = win32process.GetWindowThreadProcessId(hwnd)[1]
-        if pid in before_pids:
-            owned = False
-            raise RuntimeError("无法确认这是独立 Word 进程，已停止；不会结束用户已打开的 Word。")
+        pid = _word_process_id(bootstrap.Windows.Item(1), before_pids)
         owned = True
         phase("正在登记本次 Word 进程", pid)
         job = win32job.OpenJobObject(win32job.JOB_OBJECT_ALL_ACCESS, False, request["job"])
@@ -444,7 +509,13 @@ def worker_main(folder):
         if direction == "word_to_pdf":
             PdfStore()._check_destination(target)
         phase("正在提交输出文件", pid)
-        commit_file(temp, target, expected, cancel=cancel)
+        try:
+            commit_file(temp, target, expected, cancel=cancel)
+        except FileExistsError:
+            if request["overwrite"]:
+                raise
+            result.update(state="skipped", message="已有同名输出")
+            return
         result.update(state="success", message="PDF 转 Word 完成，请核对版式与图片型页面。" if direction == "pdf_to_word" else "Word 原生 PDF 导出完成")
         # Record the commit before COM cleanup, which can itself stall.
         _write_json(root / "result.json", result)

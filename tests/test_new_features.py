@@ -140,6 +140,55 @@ def test_page_numbers_match_rotated_preview(qapp, tmp_path, rotation, extra):
     store.close_all()
 
 
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+@pytest.mark.parametrize("user_unit", [.5, 1, 2])
+def test_page_numbers_on_scans_with_scaled_page_units(qapp, tmp_path, rotation, user_unit):
+    from app.pagenumbers import PageNumberOptions
+    source, target = tmp_path / "scan.pdf", tmp_path / "numbered.pdf"
+    pix = p.Pixmap(p.csRGB, p.IRect(0, 0, 60, 80), False)
+    pix.clear_with(235)
+    with p.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        page.insert_image(page.rect, pixmap=pix)
+        page.set_cropbox(p.Rect(20, 30, 580, 770))
+        page.set_rotation(rotation)
+        doc.xref_set_key(page.xref, "UserUnit", str(user_unit))
+        doc.save(source)
+    original = source.read_bytes()
+    store = PdfStore()
+    try:
+        pages = store.load(str(source))
+        options = PageNumberOptions(start=7)
+        before = store.number_preview(pages, 0, replace(options, mode="labels"), 400)
+        preview = store.number_preview(pages, 0, options, 400)
+        footer = int(preview.height() * .8)
+        assert preview.copy(0, footer, preview.width(), preview.height() - footer) != before.copy(
+            0, footer, before.width(), before.height() - footer), "preview page number is not visible"
+        assert preview.copy(0, 0, preview.width(), footer) == before.copy(0, 0, before.width(), footer)
+        store.write(pages, str(target), options=WriteOptions(page_numbers=options))
+        with p.open(target) as doc, p.open(source) as unnumbered:
+            page = doc[0]
+            assert page.get_text().strip() == "7"
+            zoom = 400 / page.rect.width
+            rendered = page.get_pixmap(matrix=p.Matrix(zoom, zoom), alpha=False)
+            baseline = unnumbered[0].get_pixmap(matrix=p.Matrix(zoom, zoom), alpha=False)
+            footer = int(rendered.height * .8) * rendered.stride
+            assert rendered.samples[:footer] == baseline.samples[:footer]
+            assert rendered.samples[footer:] != baseline.samples[footer:], "exported page number is not visible"
+            span = page.get_text("dict", flags=p.TEXTFLAGS_TEXT)["blocks"][0]["lines"][0]["spans"][0]
+            assert span["size"] == pytest.approx(options.font_size)
+            assert page.rotation == rotation
+            assert page.rect == unnumbered[0].rect
+            assert page.cropbox == unnumbered[0].cropbox
+            assert len(page.get_images()) == 1
+            assert float(doc.xref_get_key(page.xref, "UserUnit")[1]) == user_unit
+        assert source.read_bytes() == original
+        with p.open(source) as doc:
+            assert not doc[0].get_text().strip()
+    finally:
+        store.close_all()
+
+
 def test_page_labels_skip_cover_and_chinese_font_is_subset(qapp, tmp_path):
     from app.pagenumbers import PageNumberOptions
     source = tmp_path / "source.pdf"
@@ -165,7 +214,105 @@ def test_page_labels_skip_cover_and_chinese_font_is_subset(qapp, tmp_path):
         assert "第" not in doc[0].get_text()
         assert "第 1 页，共 2 页" in doc[1].get_text()
     assert numbered.stat().st_size < 100000
+    chinese_page = tmp_path / "chinese_page.pdf"
+    store.write(pages, str(chinese_page), options=WriteOptions(page_numbers=PageNumberOptions(skip=1, format="chinese_page")))
+    with p.open(chinese_page) as doc:
+        assert "第" not in doc[0].get_text()
+        assert "第 1 页" in doc[1].get_text()
+        assert "共" not in doc[1].get_text()
+        assert "第 2 页" in doc[2].get_text()
+        assert "共" not in doc[2].get_text()
+    assert chinese_page.stat().st_size < 100000
     store.close_all()
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_colored_header_footer_and_mirrored_numbers(qapp, tmp_path, rotation):
+    from app.pagenumbers import PageNumberOptions
+    source, target = tmp_path / "original.pdf", tmp_path / "copy.pdf"
+    make_pdf(source, count=3, rotation=rotation, crop=True)
+    original = source.read_bytes()
+    store = PdfStore()
+    try:
+        pages = store.load(str(source))
+        options = PageNumberOptions(skip=1, start=7, mirror=True, color=(0, 0, 1),
+                                    header="资料汇编", header_align="center", footer="校对")
+        preview = store.number_preview(pages, 1, options, 400)
+        store.write(pages, str(target), options=WriteOptions(page_numbers=options))
+        with p.open(target) as doc:
+            assert "资料" not in doc[0].get_text() and "校对" not in doc[0].get_text()
+            for index in (1, 2):
+                page = doc[index]
+                words = {w[4]: p.Rect(w[:4]) * page.rotation_matrix for w in page.get_text("words")}
+                heading = words["资料汇编"]
+                assert heading.y1 < page.rect.height / 4
+                assert (heading.x0 + heading.x1) / 2 == pytest.approx(page.rect.width / 2, abs=1)
+                assert words["校对"].y0 > page.rect.height * .8
+                number = words[str(6 + index)]
+                assert number.x0 > words["校对"].x1
+                assert (number.x0 < page.rect.width / 2) == (index == 1)
+                spans = [s for b in page.get_text("dict")["blocks"] for line in b["lines"]
+                         for s in line["spans"] if "DATE" not in s["text"]]
+                assert spans and all(s["color"] == 0x0000FF for s in spans)
+            zoom = 400 / doc[1].rect.width
+            pix = doc[1].get_pixmap(matrix=p.Matrix(zoom, zoom))
+            exported = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888)
+            assert preview == exported.convertToFormat(preview.format())
+        assert source.read_bytes() == original
+    finally:
+        store.close_all()
+
+
+def test_page_number_font_survives_save_worker(qapp, tmp_path):
+    from app.pagenumbers import PageNumberOptions
+    from app.pdfworker import write_pdf
+    from app.systemfonts import installed_font_buffer
+    if not installed_font_buffer("KaiTi"):
+        pytest.skip("KaiTi unavailable")
+    source, target = tmp_path / "original.pdf", tmp_path / "copy.pdf"
+    make_pdf(source)
+    store = PdfStore()
+    try:
+        pages = store.load(str(source))
+        options = PageNumberOptions(font_family="KaiTi", format="chinese_page", color=(1, 0, 0),
+                                    header="汇编", footer="样本", font_size=14)
+        write_pdf(store, pages, str(target), options=WriteOptions(page_numbers=options))
+        with p.open(target) as doc:
+            for index, page in enumerate(doc, 1):
+                assert f"第 {index} 页" in page.get_text()
+                runs = [run for run in page.get_texttrace() if run["color"] == (1, 0, 0)]
+                assert len(runs) == 3
+                assert all("KaiTi" in run["font"] and run["size"] == pytest.approx(14) for run in runs)
+        assert target.stat().st_size < 100000
+    finally:
+        store.close_all()
+
+
+def test_header_only_and_invalid_margin_text(qapp, tmp_path):
+    from app.pagenumbers import PageNumberOptions
+    source = tmp_path / "original.pdf"
+    make_pdf(source)
+    store = PdfStore()
+    try:
+        pages = store.load(str(source))
+        options = PageNumberOptions(format="none", header="报告", footer="校对")
+        target = tmp_path / "headers.pdf"
+        store.write(pages, str(target), options=WriteOptions(page_numbers=options))
+        with p.open(target) as doc:
+            assert doc[0].get_text().splitlines() == ["DATE2020 KEEP", "报告", "校对"]
+        for invalid, reason in [
+            (replace(options, header=" ", footer=""), "请填写"),
+            (replace(options, font_family="ZhiXuMissingFontForTest"), "无法嵌入"),
+            (replace(options, header="标题" * 40), "放不下"),
+            (replace(options, format="number", footer="校对" * 10), "重叠"),
+        ]:
+            with pytest.raises(ValueError, match=reason):
+                store.number_preview(pages, 0, invalid, 400)
+            with pytest.raises(PdfError, match=reason):
+                store.write(pages, str(tmp_path / "invalid.pdf"), options=WriteOptions(page_numbers=invalid))
+            assert not (tmp_path / "invalid.pdf").exists()
+    finally:
+        store.close_all()
 
 
 def test_annotations_are_independent_for_duplicate_pages_and_undo(qapp, tmp_path):
@@ -386,7 +533,7 @@ def test_word_direction_collection_docx_checks_and_preflight(tmp_path, monkeypat
     wordconvert.validate_docx(valid)
     monkeypatch.setattr(wordconvert, "word_available", lambda: True)
     calls = []
-    def convert(source, target, overwrite, progress, cancel, *, direction, pdf_mode):
+    def convert(source, target, overwrite, progress, cancel, *, direction, pdf_mode, enhance_scan=False):
         calls.append(direction)
         return "success", "done", "16.0"
     monkeypatch.setattr(wordconvert, "_convert_one", convert)
@@ -425,7 +572,7 @@ def test_text_correction_cjk_fallback_and_saved_undo(qapp, tmp_path):
 def test_outline_and_annotation_mouse_flow(qapp, tmp_path, monkeypatch):
     from PyQt6.QtCore import QPointF, QThreadPool, Qt
     from PyQt6.QtTest import QTest
-    from PyQt6.QtWidgets import QInputDialog, QMessageBox
+    from PyQt6.QtWidgets import QMessageBox
     from app.ui import MainWindow
     source = tmp_path / "source.pdf"
     make_pdf(source, count=1)
@@ -439,8 +586,11 @@ def test_outline_and_annotation_mouse_flow(qapp, tmp_path, monkeypatch):
         QThreadPool.globalInstance().waitForDone(30000)
         qapp.processEvents()
         win.sidebar_mode.setCurrentIndex(1)
-        monkeypatch.setattr(QInputDialog, "getText", lambda *args, **kwargs: ("Chapter", True))
         win.outline_panel.add()
+        tree = win.outline_panel.tree
+        editor = tree.itemWidget(tree.currentItem(), 0)
+        editor.setPlainText("Chapter")
+        QTest.keyClick(editor, Qt.Key.Key_Return)
         assert win.outline_panel.tree.topLevelItem(0).text(0) == "Chapter"
         win.ws.undo_stack.undo()
         win.refresh()
@@ -477,8 +627,51 @@ def test_outline_and_annotation_mouse_flow(qapp, tmp_path, monkeypatch):
         qapp.processEvents()
 
 
+def test_page_number_font_list_skips_invisible_names(qapp, monkeypatch):
+    from types import SimpleNamespace
+    from app import outputui
+
+    families = ["", " \t\u3000", "\u200b\ufeff", "@宋体", "Bitmap", "Arial Black", "宋体"]
+    monkeypatch.setattr(outputui, "QFontDatabase", SimpleNamespace(
+        families=lambda: families, isScalable=lambda family: family != "Bitmap"))
+    dialog = outputui.PageNumbersDialog(None)
+    try:
+        combo = dialog.font_family
+        assert [(combo.itemText(i), combo.itemData(i)) for i in range(combo.count())] == [
+            (outputui.tr("自动"), ""), ("Arial Black", "Arial Black"), ("宋体", "宋体")]
+        assert dialog.options().font_family == ""
+        combo.setCurrentIndex(1)
+        assert dialog.options().font_family == "Arial Black"
+    finally:
+        dialog.timer.stop()
+        dialog.reject()
+
+
+def test_replacement_font_list_skips_invisible_names(qapp, monkeypatch):
+    from types import SimpleNamespace
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+    from app import replacementui
+
+    families = ["", " \t\u3000", "\u200b\ufeff", "@宋体", "Bitmap", "Arial Black", "宋体"]
+    monkeypatch.setattr(replacementui, "QFontDatabase", SimpleNamespace(families=lambda: families))
+    combo = replacementui.FontChoice()
+    try:
+        assert [combo.itemText(i) for i in range(combo.count())] == ["Bitmap", "Arial Black", "宋体"]
+        combo.show()
+        combo.setCurrentText("宋体")
+        combo.showPopup()
+        assert combo.currentIndex() == 0
+        QTest.keyClick(combo.view(), Qt.Key.Key_Return)
+        assert combo.currentIndex() == 2 and combo.currentText() == "宋体"
+    finally:
+        combo.close()
+        combo.deleteLater()
+
+
 def test_page_number_dialog_preview_modes(qapp, tmp_path):
     from PyQt6.QtCore import QThreadPool
+    from PyQt6.QtGui import QColor
     from app.outputui import PageNumbersDialog
     from app.ui import MainWindow
     source = tmp_path / "source.pdf"
@@ -493,7 +686,28 @@ def test_page_number_dialog_preview_modes(qapp, tmp_path):
         QThreadPool.globalInstance().waitForDone(30000)
         qapp.processEvents()
         assert dialog.preview.pixmap() and not dialog.preview.pixmap().isNull()
+        idx = dialog.format.findData("chinese_page")
+        assert idx >= 0
+        dialog.format.setCurrentIndex(idx)
+        assert dialog.options().format == "chinese_page"
+        dialog.request_preview()
+        QThreadPool.globalInstance().waitForDone(30000)
+        qapp.processEvents()
+        assert dialog.preview.pixmap() and not dialog.preview.pixmap().isNull()
+        dialog.format.setCurrentIndex(dialog.format.findData("none"))
+        assert all(not button.isEnabled() for button in dialog.output_buttons)
+        dialog.header.setText("资料汇编")
+        dialog.footer.setText("内部校对")
+        dialog.footer_align.setCurrentIndex(dialog.footer_align.findData("right"))
+        dialog.set_color(QColor("#185fa5"))
+        dialog.set_color(QColor())  # Cancelling the picker preserves the last choice.
+        assert all(button.isEnabled() for button in dialog.output_buttons)
+        settings = dialog.options()
+        assert (settings.header, settings.footer, settings.footer_align) == ("资料汇编", "内部校对", "right")
+        assert settings.color == pytest.approx((24/255, 95/255, 165/255))
+        assert dialog.form.isRowVisible(dialog.header_row) and not dialog.form.isRowVisible(dialog.position)
         dialog.mode.setCurrentIndex(1)
+        assert not dialog.form.isRowVisible(dialog.header_row) and dialog.form.isRowVisible(dialog.label_style)
         dialog.label_style.setCurrentIndex(1)
         dialog.request_preview()
         assert dialog.preview.text() == "当前页阅读器标签：i"
@@ -551,7 +765,7 @@ def test_word_layout_mode_default_survives_direction_switch(qapp):
     from app.wordui import WordConverterWindow
     window=WordConverterWindow(direction='pdf_to_word')
     try:
-        assert window.pdf_mode.currentData()=='layout'
+        assert window.pdf_mode.currentData()=='auto'
         assert '无需安装 Word' in window.intro.text()
         window.pdf_mode.setCurrentIndex(window.pdf_mode.findData('word'))
         assert 'Microsoft Word 重排' in window.intro.text()
@@ -659,11 +873,82 @@ def test_word_converter_keeps_manual_target_and_reports_existing(qapp, tmp_path,
     window.rescan()
     assert window.table.item(0, 1).text() == str(chosen)
 
-    # An existing output is flagged so the user knows it will be skipped by default
+    # An existing output is flagged before the window allocates a numbered name.
     chosen.write_text("dummy", encoding="utf-8")
     window.rescan()
-    assert window.table.item(0, 2).text() == "已有 Word · 默认跳过"
+    assert window.table.item(0, 2).text() == "待转换 · 同名文件已存在"
     window.close()
+
+
+def test_word_converter_numbers_collisions_and_reports_actual_paths(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox
+    from app import wordui
+    from app.wordconvert import validate_docx
+
+    sources = [tmp_path / folder / "报告.pdf" for folder in ("a", "b")]
+    for index, source in enumerate(sources):
+        source.parent.mkdir()
+        with p.open() as doc:
+            doc.new_page().insert_text((45, 65), f"Generated PDF {index}")
+            doc.save(source)
+    output = tmp_path / "out"
+    output.mkdir()
+    (output / "报告.docx").write_bytes(b"existing output")
+    (output / "报告_1.docx").write_bytes(b"existing numbered output")
+    monkeypatch.setattr(wordui, "run_operation", lambda _parent, _title, work, **kwargs:
+                        work(lambda *args: None, lambda: False))
+    results = []
+    monkeypatch.setattr(QMessageBox, "exec", lambda box:
+                        results.append((box.text(), box.detailedText())))
+    window = _word_converter_fixture(monkeypatch, wordui, tmp_path, sources)
+    try:
+        window.custom_output_dir = output
+        window._refresh_targets()
+        for numbers in ((2, 3), (4, 5)):
+            window.convert()
+            assert "成功 2 · 跳过 0 · 失败 0" in results[-1][0]
+            for row, number in enumerate(numbers):
+                target = output / f"报告_{number}.docx"
+                assert window.table.item(row, 1).text() == str(target)
+                assert str(target) in results[-1][1]
+                validate_docx(target)
+        window.overwrite.setChecked(True)
+        window.convert()
+        assert "成功 2 · 跳过 0 · 失败 0" in results[-1][0]
+        assert [Path(window.table.item(row, 1).text()).stem for row in range(2)] == ["报告_4", "报告_5"]
+        assert len(list(output.glob("*.docx"))) == 6
+        assert (output / "报告.docx").read_bytes() == b"existing output"
+        assert (output / "报告_1.docx").read_bytes() == b"existing numbered output"
+    finally:
+        window.close()
+
+
+def test_word_batch_renumbers_a_target_taken_during_export(tmp_path, monkeypatch):
+    from app.ocr import word_export
+    from app.wordconvert import convert_batch, validate_docx
+
+    source, target = tmp_path / "page.pdf", tmp_path / "page.docx"
+    with p.open() as doc:
+        doc.new_page().insert_text((45, 65), "Generated PDF")
+        doc.save(source)
+    commit = word_export.commit_file
+
+    def competing_commit(temp, destination, expected, **kwargs):
+        if Path(destination) == target:
+            target.write_bytes(b"concurrent output")
+        return commit(temp, destination, expected, **kwargs)
+
+    monkeypatch.setattr(word_export, "commit_file", competing_commit)
+    reserved = tmp_path / "page_1.docx"
+    rows, cancelled, _ = convert_batch([(str(source), str(target)), (str(source), str(reserved))],
+                                       False, lambda *args: None, lambda: False, direction="pdf_to_word")
+    assert not cancelled
+    assert [row["state"] for row in rows] == ["success", "success"]
+    numbered = tmp_path / "page_2.docx"
+    assert [row["target"] for row in rows] == [str(numbered), str(reserved)]
+    assert target.read_bytes() == b"concurrent output"
+    validate_docx(numbered)
+    validate_docx(reserved)
 
 
 def test_word_converter_rejects_drop_of_other_direction(qapp, tmp_path, monkeypatch):
@@ -750,6 +1035,88 @@ def test_word_converter_delete_key_removes_selected_row(qapp, tmp_path, monkeypa
     assert window.table.rowCount() == 1
     assert window.table.item(0, 0).text() == str(pdf2)
     window.close()
+
+
+def test_drag_image_cover_reorders_the_output_and_survives_view_switch(qapp, tmp_path):
+    from PyQt6.QtCore import QPoint, Qt
+    from PyQt6.QtTest import QTest
+    from app.exportdialogs import ImageImportDialog
+    from app.imaging import images_to_pdf
+    paths = []
+    for i, color in enumerate(('red', 'green', 'blue')):
+        image = QImage(80, 100, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor[color])
+        path = str(tmp_path / f'wx_{9 - i}.png')
+        assert image.save(path)
+        paths.append(path)
+    dialog = ImageImportDialog()
+    dialog.add_paths(paths)
+    dialog.show()
+    store = PdfStore()
+    try:
+        view = dialog.files
+        for _ in range(100):
+            QTest.qWait(10)
+            if len(view.images) == 3:
+                break
+        assert all(not view.images[path].isNull() for path in paths)
+        first = view.visualItemRect(view.item(0)).center()
+        last = view.visualItemRect(view.item(2)).center() + QPoint(25, 0)
+        QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=first)
+        QTest.mouseMove(view.viewport(), last)
+        QTest.keyClick(view, Qt.Key.Key_Delete)
+        assert view.count() == 3
+        QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=last)
+        view.view_button.click()
+        assert dialog.paths() == paths[1:] + paths[:1]
+        assert dialog.btn_move_up.isEnabled() and not dialog.btn_move_down.isEnabled()
+        view.view_button.click()
+        target = str(tmp_path / 'out.pdf')
+        images_to_pdf(dialog.paths(), target, store, None, None)
+        with p.open(target) as doc:
+            assert [page.get_pixmap().pixel(5, 5) for page in doc] == [(0, 255, 0), (0, 0, 255), (255, 0, 0)]
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        store.close_all()
+
+
+@pytest.mark.parametrize('clear', [False, True])
+def test_image_readded_after_removal_ignores_late_thumbnail(qapp, tmp_path, clear):
+    from PyQt6.QtCore import Qt, QThreadPool
+    from PyQt6.QtTest import QTest
+    from app.exportdialogs import ImageImportDialog
+
+    path = str(tmp_path / 'replaced.png')
+    image = QImage(64, 64, QImage.Format.Format_RGB32)
+    image.fill(Qt.GlobalColor.red)
+    assert image.save(path)
+    dialog = ImageImportDialog()
+    try:
+        dialog.add_paths([path])
+        view = dialog.files
+        view.setCurrentRow(0)
+        view.thumbnail(path)
+        # Finish the decode while its delivery to the UI thread is still queued.
+        assert QThreadPool.globalInstance().waitForDone(5000)
+        if clear:
+            dialog.clear_files()
+        else:
+            dialog.remove_selected()
+        image.fill(Qt.GlobalColor.blue)
+        assert image.save(path)
+        dialog.add_paths([path])
+        dialog.show()
+        for _ in range(100):
+            QTest.qWait(10)
+            if path in view.images:
+                break
+        assert view.images[path].pixelColor(2, 2).blue() == 255
+        dialog.clear_files()
+        assert path not in view.images
+    finally:
+        dialog.close()
+        dialog.deleteLater()
 
 
 def test_image_import_dialog_delete_key_removes_selected_item(qapp, tmp_path):
@@ -850,6 +1217,7 @@ def test_image_import_dialog_folder_drop(qapp, tmp_path):
 
 def test_word_converter_status_colors_and_mixed_output_hint(qapp, tmp_path, monkeypatch):
     import app.wordui as wordui
+    from app.themes import ui_color
     from PyQt6.QtWidgets import QFileDialog
 
     pdf1 = tmp_path / "doc1.pdf"
@@ -861,8 +1229,8 @@ def test_word_converter_status_colors_and_mixed_output_hint(qapp, tmp_path, monk
     # Status column colors
     window._set_item(0, 2, "成功 · 已保存")
     window._set_item(1, 2, "失败 · 无法写入")
-    assert window.table.item(0, 2).foreground().color().name() == "#059669"
-    assert window.table.item(1, 2).foreground().color().name() == "#dc2626"
+    assert window.table.item(0, 2).foreground().color().name() == ui_color("success").lower()
+    assert window.table.item(1, 2).foreground().color().name() == ui_color("danger").lower()
 
     # Mixed output hint
     out_dir = tmp_path / "out"
@@ -912,8 +1280,8 @@ def test_inline_text_replace_in_place_mouse_flow(qapp, tmp_path):
         assert getattr(tools, "_inline_replace", None) is not None
         container = tools._inline_replace["widget"]
         assert container.isVisible()
-        from PyQt6.QtWidgets import QLineEdit
-        edit = container.findChild(QLineEdit)
+        from PyQt6.QtWidgets import QTextEdit
+        edit = container.findChild(QTextEdit)
         assert edit is not None and "纸序测试文本" in edit.text()
         edit.setText("纸序更新成功")
         edit.returnPressed.emit()
@@ -953,30 +1321,37 @@ def test_commit_file_tolerates_transient_permission_error(tmp_path, monkeypatch)
     assert attempts == 3
 
 
-def test_word_worker_closes_document_before_commit(tmp_path, monkeypatch):
+@pytest.mark.parametrize('suffix', ['.pdf', '.doc', '.docx'])
+def test_word_worker_closes_document_before_commit(tmp_path, monkeypatch, suffix):
     import json
+    from types import SimpleNamespace
     from app import wordconvert
     folder = tmp_path / "work"
     folder.mkdir()
-    source = tmp_path / "source.pdf"
-    target = tmp_path / "target.docx"
+    legacy = suffix != '.pdf'
+    source = tmp_path / ("source" + suffix)
+    target = tmp_path / ("target.pdf" if legacy else "target.docx")
     source.write_text("%PDF-1.4 dummy", encoding="utf-8")
     req = dict(source=str(source), target=str(target), overwrite=True,
-               expected=None, job="PageArkWord-test", direction="pdf_to_word")
+               expected=None, job="PageArkWord-test", direction="word_to_pdf" if legacy else "pdf_to_word")
     (folder / "request.json").write_text(json.dumps(req), encoding="utf-8")
 
     closed = False
     committed_while_closed = False
+    window = SimpleNamespace(Caption="") if legacy else SimpleNamespace(Hwnd=1234)
 
     class DummyDoc:
         def SaveAs2(self, FileName, FileFormat, AddToRecentFiles):
             Path(FileName).write_text("docx dummy", encoding="utf-8")
+        def ExportAsFixedFormat(self, OutputFileName, ExportFormat, **kwargs):
+            assert ExportFormat == 17
+            make_pdf(OutputFileName, count=1)
         def Close(self, SaveChanges=False):
             nonlocal closed
             closed = True
 
     class DummyWord:
-        Version = "16.0"
+        Version = "14.0" if legacy else "16.0"
         Visible = False
         DisplayAlerts = 0
         ScreenUpdating = False
@@ -985,10 +1360,8 @@ def test_word_worker_closes_document_before_commit(tmp_path, monkeypatch):
         class Documents:
             @staticmethod
             def Add(Visible=False):
-                class Win:
-                    Hwnd = 1234
                 class Doc:
-                    Windows = type("Windows", (), {"Item": staticmethod(lambda i: Win())})()
+                    Windows = SimpleNamespace(Item=lambda i: window)
                     def Close(self, SaveChanges=False): pass
                 return Doc()
             @staticmethod
@@ -1007,11 +1380,14 @@ def test_word_worker_closes_document_before_commit(tmp_path, monkeypatch):
         return orig_commit(temp, target, expected, cancel=cancel)
 
     monkeypatch.setattr(wordconvert, "commit_file", intercept_commit)
-    import pythoncom, win32process, win32job, win32api
+    import pythoncom, win32process, win32job, win32api, win32gui
     monkeypatch.setattr(pythoncom, "CoInitialize", lambda: None)
     monkeypatch.setattr(pythoncom, "CoUninitialize", lambda: None)
     monkeypatch.setattr(win32process, "EnumProcesses", lambda: [100])
-    monkeypatch.setattr(win32process, "GetWindowThreadProcessId", lambda hwnd: (0, 200))
+    monkeypatch.setattr(win32process, "GetWindowThreadProcessId", lambda hwnd: (0, {1: 100, 2: 300, 1234: 200}[hwnd]))
+    monkeypatch.setattr(win32gui, "EnumWindows", lambda cb, arg: [cb(h, arg) for h in (1, 2, 1234)])
+    monkeypatch.setattr(win32gui, "GetClassName", lambda hwnd: 'OpusApp')
+    monkeypatch.setattr(win32gui, "GetWindowText", lambda hwnd: window.Caption + ' - Word' if hwnd == 1234 else 'Word')
     monkeypatch.setattr(win32job, "OpenJobObject", lambda *args: type("Job", (), {"Close": lambda self: None})())
     monkeypatch.setattr(win32api, "OpenProcess", lambda *args: type("Handle", (), {"Close": lambda self: None})())
     monkeypatch.setattr(win32job, "AssignProcessToJobObject", lambda *args: None)
@@ -1020,10 +1396,37 @@ def test_word_worker_closes_document_before_commit(tmp_path, monkeypatch):
 
     wordconvert.worker_main(str(folder))
     result = json.loads((folder / "result.json").read_text(encoding="utf-8"))
-    assert result["state"] == "success"
+    assert result["state"] == "success", result
+    assert result['word_version'] == DummyWord.Version
+    assert json.loads((folder / 'event.json').read_text(encoding='utf-8'))['pid'] == 200
     assert closed is True
     assert committed_while_closed is True
     assert target.exists()
+
+
+@pytest.mark.parametrize('matches', [(), (1,), (2, 3)])
+def test_legacy_word_process_must_be_new_and_unambiguous(monkeypatch, matches):
+    from types import SimpleNamespace
+    import win32gui, win32process
+    from app import wordconvert
+    window = SimpleNamespace(Caption='')
+    monkeypatch.setattr(win32gui, 'EnumWindows', lambda cb, arg: [cb(h, arg) for h in (1, 2, 3)])
+    monkeypatch.setattr(win32gui, 'GetClassName', lambda hwnd: 'OpusApp')
+    monkeypatch.setattr(win32gui, 'GetWindowText', lambda hwnd: window.Caption if hwnd in matches else 'Other')
+    monkeypatch.setattr(win32process, 'GetWindowThreadProcessId', lambda hwnd: (0, hwnd))
+    with pytest.raises(RuntimeError, match='独立 Word 进程'):
+        wordconvert._word_process_id(window, {1})
+
+
+def test_word_existing_process_is_rejected_even_with_a_window_handle(monkeypatch):
+    from types import SimpleNamespace
+    import win32process
+    from app import wordconvert
+    window = SimpleNamespace(Hwnd=1234, Caption='Untouched')
+    monkeypatch.setattr(win32process, 'GetWindowThreadProcessId', lambda hwnd: (0, 100))
+    with pytest.raises(RuntimeError, match='独立 Word 进程'):
+        wordconvert._word_process_id(window, {100})
+    assert window.Caption == 'Untouched'
 
 
 def test_annotation_tools_replace_robustness(qapp, tmp_path):
@@ -1247,23 +1650,34 @@ def test_elided_title_label_adapts_to_window_shrink(qapp):
     assert "..." in shrunk_rendered or "…" in shrunk_rendered
 
 
-def test_note_viewer_dialog_and_interaction(qapp):
-    from app.editingui import NoteViewerDialog
-    content = "这是一条重要的测试便签备注内容"
-    dialog = NoteViewerDialog(None, content, can_edit=True)
-    assert dialog.editor.toPlainText() == content
-    assert dialog.editor.isReadOnly() is False
+def test_inline_note_edit_and_delete(qapp, tmp_path):
+    from app.ui import MainWindow
 
-    # 模拟修改
-    dialog.editor.setPlainText("修改后的便签内容")
-    dialog._on_save()
-    assert dialog.action == "save"
-    assert dialog.new_text == "修改后的便签内容"
-
-    # 模拟删除
-    dialog2 = NoteViewerDialog(None, content, can_edit=True)
-    dialog2._on_delete()
-    assert dialog2.action == "delete"
+    source = tmp_path / "note.pdf"
+    make_pdf(source, count=1)
+    win = MainWindow()
+    try:
+        assert win.open_files_in_tabs([str(source)])
+        win.show()
+        win.open_annotation_tools()
+        qapp.processEvents()
+        tools = win.annotation_tools
+        assert tools.commit(PageEdit("note", ((160, 150),), text="原便签", annotation_id="note"))
+        tools.open_note_editor("note", page_index=0)
+        note = tools._inline_note
+        assert note.editor.toPlainText() == "原便签" and not note.editor.isReadOnly()
+        note.editor.setPlainText("修改后的便签内容")
+        note.save_btn.click()
+        assert tools._inline_note is None and tools.ensure_annotation_summary(0)
+        annot = next(a for a in tools.snapshot["annotations"] if a["id"] == "note")
+        assert annot["content"] == "修改后的便签内容"
+        tools.select_annotation(annot, 0)
+        tools.selected_operation("delete")
+        assert tools.ensure_annotation_summary(0) and not tools.snapshot["annotations"]
+    finally:
+        win.ws.reset()
+        win.close()
+        qapp.processEvents()
 
 
 def test_page_number_spinbox_compact_sizing(qapp, tmp_path):

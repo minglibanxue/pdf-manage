@@ -1,19 +1,19 @@
 """Copy a PDF region with its hover comments expanded below the page image."""
 from __future__ import annotations
+from app.i18n import tr
 
 import math
 import os
-import tempfile
 from pathlib import Path
 
 from PyQt6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import (QColor, QFont, QFontMetricsF, QImage, QKeySequence, QPainter,
-                        QPen, QPixmap, QShortcut, QTextDocument, QTextOption)
+from PyQt6.QtGui import (QColor, QFont, QFontMetricsF, QImage, QPainter,
+                        QPen, QPixmap, QTextDocument, QTextOption)
 from PyQt6.QtWidgets import (QApplication, QDialog, QFileDialog, QGraphicsRectItem,
                              QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel,
                              QMessageBox, QPushButton, QVBoxLayout, QWidget)
 
-from app.output import OperationCancelled, check_cancel, commit_file, stamp
+from app.output import OperationCancelled, check_cancel, commit_file, output_mkstemp, stamp
 from app.pdfio import PdfError
 from app.progress import run_operation
 from app.storage import export_path
@@ -195,7 +195,7 @@ def render_capture(store, ref, region, progress, cancel):
 
 def save_capture(image, target, expected):
     """Only replace a confirmed destination, after the whole PNG is encoded."""
-    fd, temp = tempfile.mkstemp(prefix='.zhixu-capture-', suffix='.png', dir=Path(target).parent)
+    fd, temp = output_mkstemp(Path(target).parent, prefix='.zhixu-capture-', suffix='.png')
     os.close(fd)
     try:
         if not image.save(temp, 'PNG'):
@@ -226,8 +226,8 @@ class CapturePreview(QGraphicsView):
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
-        self.setAccessibleName('原文与批注说明图片预览')
-        self.setToolTip('Ctrl+滚轮缩放，拖动图片查看；复制和保存始终使用完整图片')
+        self.setAccessibleName(tr('原文与批注说明图片预览'))
+        self.setToolTip(tr('Ctrl+滚轮缩放，拖动图片查看；复制和保存始终使用完整图片'))
 
     def set_mode(self, mode):
         self.mode = mode
@@ -289,13 +289,13 @@ class CaptureDialog(QDialog):
     def __init__(self, host, image, count, page_index, source_path):
         super().__init__(host)
         self.host, self.image = host, image
-        self.setWindowTitle('区域图片预览')
+        self.setWindowTitle(tr('区域图片预览'))
         available = host.screen().availableGeometry()
         self.setMinimumSize(640, 480)
         self.resize(min(1100, available.width() - 64), min(820, available.height() - 64))
         layout = QVBoxLayout(self)
-        hint = QLabel(f'已整理 {count} 条有备注的批注，图片中的编号与下方说明对应。' if count else
-                      '选区内没有带备注的批注，将导出原文区域。', self)
+        hint = QLabel(tr('已整理 {p0} 条有备注的批注，图片中的编号与下方说明对应。', p0=f'{count}') if count else
+                      tr('选区内没有带备注的批注，将导出原文区域。'), self)
         hint.setWordWrap(True)
         layout.addWidget(hint)
         self.preview = CapturePreview(image, self)
@@ -319,42 +319,42 @@ class CaptureDialog(QDialog):
         zoom.addStretch()
         layout.addLayout(zoom)
         layout.addWidget(self.preview, 1)
-        detail = QLabel(f'{image.width()} × {image.height()} 像素 · Ctrl+滚轮缩放，拖动查看', self)
+        detail = QLabel(tr('{p0} × {p1} 像素 · Ctrl+滚轮缩放，拖动查看', p0=f'{image.width()}', p1=f'{image.height()}'), self)
         detail.setObjectName('hint')
         layout.addWidget(detail)
-        self.feedback = QLabel('可复制后粘贴到聊天窗口，或保存为 PNG 图片。', self)
+        self.feedback = QLabel(tr('可复制后粘贴到聊天窗口，或保存为 PNG 图片。'), self)
         self.feedback.setWordWrap(True)
         layout.addWidget(self.feedback)
         buttons = QHBoxLayout()
-        copy = QPushButton('复制图片', self)
+        copy = QPushButton(tr('复制图片'), self)
         copy.setDefault(True)
-        copy.setToolTip('复制整张图片，包括下方所有批注说明（Ctrl+C）')
+        copy.setToolTip(tr('复制整张图片，包括下方所有批注说明'))
         copy.clicked.connect(self.copy)
         buttons.addWidget(copy)
-        save = QPushButton('保存图片…', self)
+        save = QPushButton(tr('保存图片…'), self)
         save.clicked.connect(self.save)
         buttons.addWidget(save)
         buttons.addStretch()
-        reselect = QPushButton('重新框选', self)
+        reselect = QPushButton(tr('重新框选'), self)
         reselect.setAutoDefault(False)
         reselect.clicked.connect(self.accept)
         buttons.addWidget(reselect)
-        close = QPushButton('关闭', self)
+        close = QPushButton(tr('关闭'), self)
         close.clicked.connect(self.reject)
         buttons.addWidget(close)
         layout.addLayout(buttons)
-        self.shortcut = QShortcut(QKeySequence.StandardKey.Copy, self)
-        self.shortcut.activated.connect(self.copy)
+        from app.shortcuts import bind_window
+        bind_window(self)
         self.default_path = export_path(Path(source_path).with_name(
             f'{Path(source_path).stem}_第{page_index + 1}页_区域批注.png'))
 
     def copy(self):
         QApplication.clipboard().setImage(self.image)
-        self.feedback.setText('已复制整张图片，可直接粘贴到聊天窗口。')
+        self.feedback.setText(tr('已复制整张图片，可直接粘贴到聊天窗口。'))
 
     def save(self):
-        path, _ = QFileDialog.getSaveFileName(self, '保存区域图片', str(self.default_path),
-                                            'PNG 图片 (*.png)',
+        path, _ = QFileDialog.getSaveFileName(self, tr('保存区域图片'), str(self.default_path),
+                                            tr('PNG 图片 (*.png)'),
                                             options=QFileDialog.Option.DontConfirmOverwrite)
         if not path:
             return
@@ -365,15 +365,15 @@ class CaptureDialog(QDialog):
                 raise PdfError('不能覆盖已打开的原文件，请另选文件名。')
             expected = stamp(path)
             if expected is not None and QMessageBox.question(
-                    self, '替换图片？', '保存位置已有同名图片，是否替换？',
+                    self, tr('替换图片？'), tr('保存位置已有同名图片，是否替换？'),
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 return
             run_operation(self, '保存区域图片', lambda progress: save_capture(self.image, path, expected))
             self.default_path = path
-            self.feedback.setText(f'已保存：{path}')
+            self.feedback.setText(tr('已保存：{p0}', p0=f'{path}'))
         except (PdfError, OSError) as exc:
-            QMessageBox.warning(self, '图片未保存', str(exc))
+            QMessageBox.warning(self, tr('图片未保存'), str(exc))
 
 
 class RegionCapture(QObject):
@@ -383,8 +383,18 @@ class RegionCapture(QObject):
         self.active = False
         self.start = self.overlay = self.ref = self.index = None
         self.workspace = self.generation = None
+        # 「框选并复制图片」: release copies straight to the clipboard, no preview.
+        self.copy_only = False
 
-    def begin(self):
+    def begin_after_menu(self, *, copy_only):
+        # Let Qt finish closing the popup and restoring focus before the region
+        # tool starts treating window deactivation as an exit.
+        workspace = self.host.ws
+        QTimer.singleShot(0, lambda: self.begin(copy_only) if self.host.ws is workspace else None)
+
+    def begin(self, copy_only=None):
+        if copy_only is not None:
+            self.copy_only = copy_only
         if not self.host.ws.pages or not self.host._allow_operation('copy'):
             return
         tools = getattr(self.host, 'annotation_tools', None)
@@ -402,7 +412,31 @@ class RegionCapture(QObject):
         self.view.viewport().setCursor(Qt.CursorShape.CrossCursor)
         # Installed only during capture, ahead of text/image/hover event handlers.
         QApplication.instance().installEventFilter(self)
-        self.host.statusBar().showMessage('在一页内拖动框选区域，松开后预览并复制或保存图片；Esc 取消。')
+        if self.copy_only:
+            self.host.statusBar().showMessage(tr('框选并复制图片：在一页内拖动框选区域，松开后直接复制图片；Esc 取消。'))
+        else:
+            self.host.statusBar().showMessage(tr('在一页内拖动框选区域，松开后预览并复制或保存图片；Esc 取消。'))
+
+    def _show_copied_hint(self):
+        # Floating hint on the canvas: the status bar is rewritten by page/selection
+        # updates, so a status message alone can disappear immediately.
+        hint = getattr(self, '_copied_hint', None)
+        if hint is None or hint.parent() is not self.view.viewport():
+            hint = self._copied_hint = QLabel(self.view.viewport())
+            hint.setObjectName('captureCopiedHint')
+            hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            hint.setStyleSheet('QLabel#captureCopiedHint { background: rgba(15, 118, 110, 225); color: white;'
+                               ' padding: 6px 14px; border-radius: 6px; font-weight: 600; }')
+            self._copied_hint_timer = QTimer(hint)
+            self._copied_hint_timer.setSingleShot(True)
+            self._copied_hint_timer.timeout.connect(hint.hide)
+        hint.setText(tr('已复制'))
+        hint.adjustSize()
+        viewport = self.view.viewport()
+        hint.move((viewport.width() - hint.width()) // 2, max(0, viewport.height() - hint.height() - 24))
+        hint.show()
+        hint.raise_()
+        self._copied_hint_timer.start(2500)
 
     def cancel(self):
         if self.overlay is not None and self.overlay.scene() is not None:
@@ -445,7 +479,7 @@ class RegionCapture(QObject):
                 return True
             if kind == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
                 self.cancel()
-                self.host.statusBar().showMessage('已取消框选。', 3000)
+                self.host.statusBar().showMessage(tr('已取消框选。'), 3000)
                 return True
             if kind in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) and self.start is not None:
                 return True
@@ -490,16 +524,23 @@ class RegionCapture(QObject):
                         self.begin()
                         return True
                     region = (local.left(), local.top(), local.right(), local.bottom())
-                    QTimer.singleShot(0, lambda: self.export(ref, index, region))
+                    copy_only = self.copy_only
+                    QTimer.singleShot(0, lambda copy_only=copy_only: self.export(ref, index, region, copy_only))
             return True
         return kind in (QEvent.Type.MouseButtonDblClick, QEvent.Type.ContextMenu, QEvent.Type.Wheel)
 
-    def export(self, ref, index, region):
+    def export(self, ref, index, region, copy_only=False):
         try:
             if index >= len(self.host.ws.pages) or self.host.ws.pages[index].render_key != ref.render_key:
                 raise PdfError('页面已改变，请重新框选。')
             image, count = run_operation(self.host, '生成区域图片', lambda progress, cancel:
                 render_capture(self.host.store, ref, region, progress, cancel), cancellable=True)
+            if copy_only:
+                # Only touch the clipboard after the image was generated successfully.
+                QApplication.clipboard().setImage(image)
+                self.begin(copy_only=True)
+                self._show_copied_hint()
+                return
             dialog = CaptureDialog(self.host, image, count, index, ref.source_path)
             try:
                 reselect = dialog.exec() == QDialog.DialogCode.Accepted
@@ -508,6 +549,6 @@ class RegionCapture(QObject):
             if reselect:
                 QTimer.singleShot(0, self.begin)
         except OperationCancelled:
-            self.host.statusBar().showMessage('已取消生成区域图片。', 3500)
+            self.host.statusBar().showMessage(tr('已取消生成区域图片。'), 3500)
         except Exception as exc:
-            QMessageBox.warning(self.host, '区域图片未生成', str(exc))
+            QMessageBox.warning(self.host, tr('区域图片未生成'), str(exc))

@@ -40,7 +40,63 @@ def _regions(active, width, height, cell=6):
     return output
 
 
-def page_figures(page, layout, warnings, *, background=False):
+def _scan_artwork(page, layout):
+    """Find isolated coloured figures in a scan without treating paper as an image."""
+    import pymupdf as p
+    from PIL import Image, ImageChops
+
+    width, height = page.cropbox.width, page.cropbox.height
+    scale = min(1, 1000 / max(width, height))
+    matrix = p.Matrix(scale, scale).prerotate(-page.rotation)
+    pix = page.get_pixmap(matrix=matrix, colorspace=p.csRGB, alpha=False, annots=False)
+    image = Image.frombytes('RGB', (pix.width, pix.height), pix.samples)
+    red, green, blue = image.split()
+    low = ImageChops.darker(red, ImageChops.darker(green, blue))
+    high = ImageChops.lighter(red, ImageChops.lighter(green, blue))
+    chroma = ImageChops.subtract(high, low).point(lambda value: 255 if value > 45 else 0)
+    reddish = ImageChops.subtract(red, ImageChops.lighter(green, blue)).point(lambda value: 255 if value > 45 else 0)
+    hue = image.convert('HSV').getchannel('H')
+    pale = low.point(lambda value: 255 if value < 243 else 0)
+    panels = [p.Rect(box) for box in _regions(pale.tobytes(), pix.width, pix.height, cell=4)]
+    tables = [p.Rect(item['bbox']) for item in layout if item['kind'] == 'table']
+    candidates = []
+    for bounds in _regions(chroma.tobytes(), pix.width, pix.height, cell=4):
+        box = p.Rect(bounds)
+        if box.width < 70 * scale or box.height < 45 * scale:
+            continue
+        histogram = hue.crop(bounds).histogram(chroma.crop(bounds))
+        hues = [index for index in range(0, 256, 16)
+                if sum(histogram[index:index+16]) >= max(24, box.get_area() * .003)]
+        if not any(32 <= b - a <= 224 for a in hues for b in hues):
+            continue
+        # Include the enclosing quiet border of a diagram when it is next to its coloured content.
+        panel = next((rect for rect in panels if rect.contains(box) and
+                      max(abs(a-b) for a,b in zip(rect,box)) <= 36 * scale and rect.get_area() < box.get_area() * 1.6), box)
+        candidates.append((panel, 'figure'))
+    marks = [p.Rect(bounds) for bounds in _regions(reddish.tobytes(), pix.width, pix.height, cell=4)]
+    for box in sorted(marks, key=lambda rect: -rect.get_area()):
+        if (22 * scale <= box.width <= width * scale * .4 and 22 * scale <= box.height <= height * scale * .4
+                and .4 <= box.width / box.height <= 2.4
+                and not any((other & box).get_area() >= box.get_area() * .8 for other, _ in candidates)):
+            candidates.append((box, 'mark'))
+    figures = []
+    for rectangle, role in candidates:
+        box = (rectangle + (pix.x, pix.y, pix.x, pix.y)) * ~matrix * page.derotation_matrix
+        if any(box.intersects(table) for table in tables) or box.get_area() > width * height * .35:
+            continue
+        art_scale = export_image_scale(box.width, box.height, 2)
+        artwork = page.get_pixmap(matrix=p.Matrix(art_scale, art_scale).prerotate(-page.rotation),
+                                  clip=box * page.rotation_matrix, alpha=False, annots=False)
+        if not artwork.width or not artwork.height:
+            continue
+        figures.append(dict(kind='image', bbox=tuple(box), data=artwork.tobytes('png'), image_role=role))
+        for item in layout:
+            if item['kind'] == 'text' and box.contains(p.Rect(item['bbox'])):
+                item['image_text'] = True
+    return figures
+
+
+def page_figures(page, layout, warnings, *, background=False, embedded_only=False):
     import pymupdf as p
     width,height=page.cropbox.width,page.cropbox.height
     area=width*height
@@ -48,6 +104,19 @@ def page_figures(page, layout, warnings, *, background=False):
     boxes=[(p.Rect(item['bbox']),False) for item in images if 100<p.Rect(item['bbox']).get_area()<area*.65]
     editable=[p.Rect(item['bbox']) for item in layout if item['kind'] in ('text','table')]
     has_scan=any(p.Rect(item['bbox']).get_area()>=area*.65 for item in images)
+    if embedded_only:
+        # Keep independent illustrations and recognisable artwork, without a page backdrop.
+        figures = []
+        for box, _ in boxes:
+            box &= p.Rect(0, 0, width, height)
+            if box.is_empty or any(box.intersects(region) for region in editable):
+                continue
+            scale = export_image_scale(box.width, box.height)
+            matrix = p.Matrix(scale, scale).prerotate(-page.rotation)
+            pix = page.get_pixmap(matrix=matrix, clip=box * page.rotation_matrix, alpha=True, annots=False)
+            if pix.width and pix.height:
+                figures.append(dict(kind='image', bbox=tuple(box), data=pix.tobytes('png'), image_role='figure'))
+        return [*figures, *_scan_artwork(page, layout)] if has_scan else figures
     if background and has_scan:
         from app.ocr.scan_layout import restore_scan
         return restore_scan(page,layout,warnings)
@@ -162,6 +231,86 @@ def native_graphic_text(page, raw):
                         span['image_text']=True
                         if (box,colour) not in protected:protected.append((box,colour))
     return protected
+
+
+def flow_figures(page, layout, warnings, *, scanned):
+    """Extract artwork separately from the Word paragraphs and table grid."""
+    import pymupdf as p
+    from io import BytesIO
+    from PIL import Image
+
+    if scanned:
+        from app.ocr.scan_layout import restore_scan
+        return restore_scan(page, layout, warnings, reflow=True)
+
+    images = page.get_image_info()
+    drawings = page.get_drawings()
+    if not images and not drawings:
+        return []
+    bounds = page.rect
+    tables = [p.Rect(item['bbox']) for item in layout if item['kind'] == 'table']
+    text = [item for item in layout if item['kind'] == 'text']
+    regions = [(p.Rect(image['bbox']) & bounds, 'figure') for image in images]
+    for drawing in drawings:
+        box = p.Rect(drawing['rect'])
+        if drawing.get('fill') and not drawing.get('color') and all(path[0] == 're' for path in drawing['items']):
+            shaded = [item for item in text if item.get('fill_colour') and box.contains(p.Rect(item['bbox']))]
+            if shaded:
+                for item in shaded:
+                    item.setdefault('fill_bbox', tuple(box))
+                continue
+        curved = any(path[0] == 'c' for path in drawing['items'])
+        padding = max(.5, (drawing.get('width') or 0) / 2)
+        box = (box + (-padding, -padding, padding, padding)) & bounds
+        if box.is_empty:
+            continue
+        if not curved and any((table + (-1, -1, 1, 1)).contains(box) for table in tables):
+            continue
+        role = 'mark' if curved and box.width < bounds.width * .4 and box.height < bounds.height * .4 else 'figure'
+        regions.append((box, role))
+
+    merged = []
+    for box, role in sorted(regions, key=lambda entry: -entry[0].get_area()):
+        if box.is_empty:
+            continue
+        for index, (previous, previous_role) in enumerate(merged):
+            if (box & previous).get_area() >= box.get_area() * .6:
+                merged[index] = (box | previous, previous_role)
+                break
+        else:
+            merged.append((box, role))
+    if not merged:
+        return []
+
+    backdrop = electronic_background(page, layout)[0]
+    figures = []
+    with Image.open(BytesIO(backdrop['data'])) as clean:
+        x_scale, y_scale = clean.width / bounds.width, clean.height / bounds.height
+        for box, role in merged:
+            pixels = (math.floor(box.x0 * x_scale), math.floor(box.y0 * y_scale),
+                      math.ceil(box.x1 * x_scale), math.ceil(box.y1 * y_scale))
+            stream = BytesIO()
+            clean.crop(pixels).save(stream, format='PNG')
+            figures.append(dict(kind='image', bbox=tuple(box), data=stream.getvalue(), image_role=role))
+    for item in text:
+        for run in item.get('runs', ()):
+            if not run.get('image_text'):
+                continue
+            box = p.Rect(run['bbox'])
+            figure = next((figure for figure in figures
+                           if (p.Rect(figure['bbox']) + (-1, -1, 1, 1)).contains(box)), None)
+            if figure:
+                figure['ocr_text'] = figure.get('ocr_text', '') + run['text']
+            else:
+                run['image_text'] = False
+        runs = item.get('runs', ())
+        if runs:
+            if all(run.get('image_text') for run in runs):
+                item['image_text'] = True
+            item['text'] = ''.join(run['text'] for run in runs if not run.get('image_text'))
+            item['runs'] = [run for run in runs if not run.get('image_text')]
+    layout[:] = [item for item in layout if not item.get('image_text')]
+    return figures
 
 
 def electronic_background(page, layout):

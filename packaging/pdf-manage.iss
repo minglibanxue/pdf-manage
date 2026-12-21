@@ -80,6 +80,7 @@ Name: "contextmenus"; Description: "启用右键快捷工具（PDF、图片、Wo
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.doc\shell\PageArkWordToPDF"; ValueType: none; Flags: deletekey; Tasks: not contextmenus
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.docx\shell\PageArkWordToPDF"; ValueType: none; Flags: deletekey; Tasks: not contextmenus
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\PageArkWordToPDF"; ValueType: none; Flags: deletekey; Tasks: not contextmenus
+Root: HKCU; Subkey: "Software\Classes\CLSID\{{41AFF37A-E9F9-43F8-B2EF-10D3EED33033}"; ValueType: none; Flags: deletekey; Tasks: not contextmenus
 #sub ImageRegistry
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\{#ImageExtensions[ImageIndex]}\shell\ZhiXuImageToPDF"; ValueType: none; Flags: deletekey; Tasks: not contextmenus
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\{#ImageExtensions[ImageIndex]}\shell\ZhiXuCompressImage"; ValueType: none; Flags: deletekey; Tasks: not contextmenus
@@ -111,6 +112,10 @@ Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.markdown\shell\Zhi
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\PDFManageSplit"; ValueType: none; Flags: deletekey; Tasks: not contextmenus
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\PDFManageMerge"; ValueType: none; Flags: deletekey; Tasks: not contextmenus
 Root: HKCU; Subkey: "Software\Classes\CLSID\{{6C0E4D2A-73C6-4D15-AF0E-619C12573B89}"; ValueType: none; Flags: deletekey; Tasks: not contextmenus
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\PDFManageOpen"; ValueType: none; Flags: deletekey; Tasks: not contextmenus
+Root: HKCU; Subkey: "Software\Classes\CLSID\{{A4F88A9C-7295-45F9-B622-E0F97163170D}"; ValueType: none; Flags: deletekey; Tasks: not contextmenus
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\PDFManageBatchPrint"; ValueType: none; Flags: deletekey; Tasks: not contextmenus
+Root: HKCU; Subkey: "Software\Classes\CLSID\{{24CDC528-4112-4C8B-8C06-FAC901D52FC9}"; ValueType: none; Flags: deletekey; Tasks: not contextmenus
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\PDFManageSplit"; ValueType: string; ValueName: ""; ValueData: "用纸序 PDF 拆分"; Flags: uninsdeletekey; Tasks: contextmenus
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\PDFManageSplit"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName}"; Tasks: contextmenus
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\PDFManageSplit"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"; Tasks: contextmenus
@@ -122,6 +127,20 @@ Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\PDFManag
 Root: HKCU; Subkey: "Software\Classes\CLSID\{{6C0E4D2A-73C6-4D15-AF0E-619C12573B89}"; ValueType: string; ValueName: ""; ValueData: "纸序 PDF 多选合并入口"; Flags: uninsdeletekey; Tasks: contextmenus
 Root: HKCU; Subkey: "Software\Classes\CLSID\{{6C0E4D2A-73C6-4D15-AF0E-619C12573B89}\LocalServer32"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --pdf-shell-server"; Tasks: contextmenus
 Root: HKCU; Subkey: "Software\Classes\CLSID\{{6C0E4D2A-73C6-4D15-AF0E-619C12573B89}\PythonCOM"; ValueType: string; ValueName: ""; ValueData: "app.pdfshell.MergeDropTarget"; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\PDFManageOpen"; ValueType: string; ValueName: ""; ValueData: "用纸序 PDF 打开"; Flags: uninsdeletekey; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\PDFManageOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName}"; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\PDFManageOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\PDFManageOpen\DropTarget"; ValueType: string; ValueName: "CLSID"; ValueData: "{{A4F88A9C-7295-45F9-B622-E0F97163170D}"; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\CLSID\{{A4F88A9C-7295-45F9-B622-E0F97163170D}"; ValueType: string; ValueName: ""; ValueData: "纸序 PDF 打开入口"; Flags: uninsdeletekey; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\CLSID\{{A4F88A9C-7295-45F9-B622-E0F97163170D}\LocalServer32"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --pdf-open-shell-server"; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\CLSID\{{A4F88A9C-7295-45F9-B622-E0F97163170D}\PythonCOM"; ValueType: string; ValueName: ""; ValueData: "app.pdfshell.MergeDropTarget"; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\PDFManageBatchPrint"; ValueType: string; ValueName: ""; ValueData: "用纸序 PDF 批量打印"; Flags: uninsdeletekey; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\PDFManageBatchPrint"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName}"; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\PDFManageBatchPrint"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\PDFManageBatchPrint\DropTarget"; ValueType: string; ValueName: "CLSID"; ValueData: "{{24CDC528-4112-4C8B-8C06-FAC901D52FC9}"; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\CLSID\{{24CDC528-4112-4C8B-8C06-FAC901D52FC9}"; ValueType: string; ValueName: ""; ValueData: "纸序 PDF 批量打印入口"; Flags: uninsdeletekey; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\CLSID\{{24CDC528-4112-4C8B-8C06-FAC901D52FC9}\LocalServer32"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --pdf-print-shell-server"; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\CLSID\{{24CDC528-4112-4C8B-8C06-FAC901D52FC9}\PythonCOM"; ValueType: string; ValueName: ""; ValueData: "app.pdfshell.MergeDropTarget"; Tasks: contextmenus
 Root: HKCU; Subkey: "Software\Classes\{#MyAppProgId}"; ValueType: string; ValueName: ""; ValueData: "PDF 文档"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\{#MyAppProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"",1"
 Root: HKCU; Subkey: "Software\Classes\{#MyAppProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
@@ -136,22 +155,64 @@ Root: HKCU; Subkey: "Software\PDFManage\Capabilities\FileAssociations"; ValueTyp
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "PDFManage"; ValueData: "Software\PDFManage\Capabilities"; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.doc\shell\PageArkWordToPDF"; ValueType: string; ValueName: ""; ValueData: "Word 转 PDF"; Flags: uninsdeletekey; Tasks: contextmenus
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.doc\shell\PageArkWordToPDF"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName}"; Tasks: contextmenus
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.doc\shell\PageArkWordToPDF"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"; Tasks: contextmenus
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.doc\shell\PageArkWordToPDF\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --word-to-pdf ""%1"""; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.doc\shell\PageArkWordToPDF"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.doc\shell\PageArkWordToPDF\command"; ValueType: none; Flags: deletekey; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.doc\shell\PageArkWordToPDF\DropTarget"; ValueType: string; ValueName: "CLSID"; ValueData: "{{41AFF37A-E9F9-43F8-B2EF-10D3EED33033}"; Tasks: contextmenus
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.docx\shell\PageArkWordToPDF"; ValueType: string; ValueName: ""; ValueData: "Word 转 PDF"; Flags: uninsdeletekey; Tasks: contextmenus
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.docx\shell\PageArkWordToPDF"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName}"; Tasks: contextmenus
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.docx\shell\PageArkWordToPDF"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"; Tasks: contextmenus
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.docx\shell\PageArkWordToPDF\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --word-to-pdf ""%1"""; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.docx\shell\PageArkWordToPDF"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.docx\shell\PageArkWordToPDF\command"; ValueType: none; Flags: deletekey; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.docx\shell\PageArkWordToPDF\DropTarget"; ValueType: string; ValueName: "CLSID"; ValueData: "{{41AFF37A-E9F9-43F8-B2EF-10D3EED33033}"; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\CLSID\{{41AFF37A-E9F9-43F8-B2EF-10D3EED33033}"; ValueType: string; ValueName: ""; ValueData: "纸序 PDF Word 转 PDF 入口"; Flags: uninsdeletekey; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\CLSID\{{41AFF37A-E9F9-43F8-B2EF-10D3EED33033}\LocalServer32"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --word-shell-server"; Tasks: contextmenus
+Root: HKCU; Subkey: "Software\Classes\CLSID\{{41AFF37A-E9F9-43F8-B2EF-10D3EED33033}\PythonCOM"; ValueType: string; ValueName: ""; ValueData: "app.pdfshell.MergeDropTarget"; Tasks: contextmenus
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\PageArkWordToPDF"; ValueType: string; ValueName: ""; ValueData: "批量 Word 转 PDF"; Flags: uninsdeletekey; Tasks: contextmenus
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\PageArkWordToPDF"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName}"; Tasks: contextmenus
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\PageArkWordToPDF"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"; Tasks: contextmenus
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\PageArkWordToPDF\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --word-to-pdf ""%1"""; Tasks: contextmenus
 
 [Run]
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent runasoriginaluser; Check: IsInAppUpdate
 Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent
 Filename: "ms-settings:defaultapps?registeredAppUser=PDFManage"; Description: "在 Windows 设置中选择默认 PDF 应用"; Flags: shellexec postinstall skipifsilent unchecked
 
 [Code]
+function OpenProcess(Access: LongWord; InheritHandle: Boolean; ProcessId: LongWord): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: THandle; Milliseconds: LongWord): LongWord;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function UpdateCallerPid: Integer;
+begin
+  Result := StrToIntDef(ExpandConstant('{param:ZhiXuUpdatePid|0}'), 0);
+end;
+
+function IsInAppUpdate: Boolean;
+begin
+  Result := WizardSilent and (UpdateCallerPid > 0);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Caller: THandle;
+begin
+  Result := '';
+  if not IsInAppUpdate then Exit;
+  Caller := OpenProcess($00100000, False, UpdateCallerPid);  { SYNCHRONIZE only }
+  if Caller = 0 then begin
+    if DLLGetLastError <> 87 then Result := '无法确认纸序 PDF 已退出。请关闭软件后重试。';
+    Exit;  { ERROR_INVALID_PARAMETER: process has already exited }
+  end;
+  try
+    if WaitForSingleObject(Caller, 120000) <> 0 then
+      Result := '纸序 PDF 仍在运行，更新未开始。请关闭软件后重试。';
+  finally
+    CloseHandle(Caller);
+  end;
+end;
+
 procedure InitializeWizard;
 var
   ToolsHint: TNewStaticText;

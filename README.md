@@ -1,79 +1,142 @@
-<img src="app/assets/app.png" alt="纸序 PDF 图标" width="72" align="right">
+<img src="app/assets/app.png" alt="ZhiXu PDF icon" width="72" align="right">
 
-# 纸序 PDF
+# ZhiXu PDF · 纸序 PDF
 
-**免费、开源的 Windows PDF 工具箱。** 阅读、整理、批注、打印和格式转换，文档在本机处理，无需登录。
+English · [简体中文](README.zh-CN.md)
 
-**[下载最新版](https://github.com/d8349565/pdf-manage/releases/latest)** · [使用指南](docs/USAGE.md) · [更新记录](CHANGELOG.md) · [问题反馈](https://github.com/d8349565/pdf-manage/issues)
+**A free, open-source PDF toolbox for Windows.** Read and organize pages, annotate documents, clean scans, compare PDFs, print, and convert formats. Documents are processed locally, with no account required.
 
-## 快速开始
+**[Download the latest release](https://github.com/d8349565/pdf-manage/releases/latest)** · [Gitee mirror](https://gitee.com/ldzfy/pdf-manage/releases) · [User guide (中文)](docs/USAGE.md) · [Changelog (中文)](CHANGELOG.md) · [Report an issue](https://github.com/d8349565/pdf-manage/issues)
 
-适用于 Windows x64。安装包和绿色版均无需自行安装 Python。
+## Quick Start
 
-1. 在下载页面选择 `ZhiXuPDF-Setup.exe`，运行安装。也可选择绿色 ZIP，完整解压后运行其中的 `ZhiXuPDF.exe`。
-2. 把 PDF、OFD 或图片拖进窗口，或从“文件 → 打开 PDF / OFD / 图片”选择文件，即可查看页面。
-3. 切换到“整理页面”进行排序、旋转、复制或拆分；完成后点“文件 → 另存为”，保留原件并生成新文件。
+For Windows x64. Neither the installer nor the portable edition requires a separate Python installation.
 
-绿色版请保留 `_internal` 和 `portable.ini`，解压到独立且可写的目录。设置、缓存与默认 OCR 组件保存在自己的 `Data` 中；右键菜单按需启用，移动或删除前的处理见[绿色版说明](docs/USAGE.md#安装版与绿色版)。
+1. On the release page, expand **Assets**, download `ZhiXuPDF-Setup.exe`, and run the installer. Alternatively, download `ZhiXuPDF-Portable-vX.Y.Z.zip`, extract the entire archive, and run `ZhiXuPDF.exe`. The **Source code** archives are for developers and cannot be run directly.
+2. Drag a PDF, OFD, or image into the window, or open it from the **File** menu, to view its pages.
+3. Switch to the page organizer to reorder, rotate, or copy pages. Choose **File → Save As** to create a new PDF. Open that copy to see the saved result.
 
-**需要识别扫描文字时**，另行下载 [OCR 增强包](https://github.com/d8349565/pdf-manage/releases/latest/download/ZhiXuPDF-OCR-win-x64.zip)，从“扫描 → 文字识别（OCR）”导入 ZIP。已有兼容组件可继续使用，无需随主程序更新重装。[安装与使用说明](docs/OCR.md)
+Use the home page to merge, split or compress PDFs, convert images to PDF, or run OCR. Press **Ctrl+K** to find a tool by name or shortcut. When you select multiple pages, image export, OCR, new watermarks and printing use that selection by default. You can switch to all pages before starting.
 
-## 功能
+In the installed edition, open the update notice and choose **Update now** to download the installer. In **File → App settings → Updates & System**, choose GitHub or Gitee as the preferred source. The app tries the other source if needed, verifies the installer, and asks before installing. If both sources fail, retry or download the latest package from the [Gitee release page](https://gitee.com/ldzfy/pdf-manage/releases). Older installations need one manual upgrade to a version with this feature.
 
-| 场景 | 主要能力 |
+For the portable edition, keep `_internal` and `portable.ini` beside the executable and extract everything into a separate, writable folder. Settings, caches, and the default OCR components are stored in its own `Data` folder. Explorer context-menu tools are optional; see the [portable edition notes (中文)](docs/USAGE.md#安装版与绿色版) before moving or deleting the folder.
+
+**To recognize text in scans**, download the separate [OCR add-on](https://github.com/d8349565/pdf-manage/releases/download/v1.3.4/ZhiXuPDF-OCR-win-x64.zip). Open a scanned PDF, choose **Tools → Text Recognition (OCR) → Install Local OCR Add-on…**, and select the ZIP file. Compatible components can be reused when updating the main app. [OCR setup and usage (中文)](docs/OCR.md)
+
+This page describes the current source code. For a downloaded build, check its corresponding [release notes](https://github.com/d8349565/pdf-manage/releases).
+
+## Interface languages
+
+The app follows the system’s display language by default. English, Simplified Chinese, Traditional Chinese, Japanese, Korean, German, French, and Spanish are available. In **File → App settings → General**, choose **Interface language** and click **Save and apply**. The language changes on the next launch. Unsupported system languages use English. Some advanced tools and error messages may still appear in English or Simplified Chinese.
+
+Translations are stored in shared text catalogues with checks for new messages and formatting placeholders. See [translation maintenance (中文)](docs/LOCALIZATION.md) to contribute or keep translations in sync with interface changes.
+
+## Features
+
+[![ZhiXu PDF feature map: reading, page organization, review and extraction, experimental PDF comparison, scanning and OCR, conversion, printing, and document tools](docs/images/feature-map-en.svg)](docs/images/feature-map-en.svg)
+
+<details>
+<summary>View the feature list in English</summary>
+
+| Task | What you can do |
 | --- | --- |
-| 阅读 | PDF / OFD、多文件标签、单页 / 双页 / 四页布局、首尾页跳转、搜索与书签 |
-| 整理 | 合并、拆分、提取、插页、拖动排序、复制粘贴、Ctrl+拖动复制、页面大小与单页分割 |
-| 审阅 | 高亮、便签、画笔与图形批注，文本框、图片、单行文字修正，马赛克与批注图片分享 |
-| 区域摘录 | 在独立预览中逐页画框，选区可移动、调整、删除和撤销；拼到 A4 或按区域独立分页，导出新 PDF |
-| 扫描 | 去底色、裁纸、拉正、扫描纠偏；安装离线 OCR 后可搜索、复制文字并导出可编辑文档 |
-| 转换 | Word、图片、Markdown 转 PDF；PDF 转 Word、Excel、TXT 和图片 |
-| 打印 | 多页合一、灰度、单双面，小册子对折排版、左右装订与正反面分批打印 |
-| 文档工具 | PDF 与图片压缩、密码与权限保护、页码、文字 / 图片水印、骑缝章 |
+| Reading | Open PDF and OFD files in tabs, resume recent documents, and switch between one-, two-, and four-page layouts. Search, navigate bookmarks, open and save PDF attachments, adjust reading colors, or use full-screen and borderless modes. |
+| Page organization | Merge files or open tabs. Split, extract, insert, reorder, copy and paste pages. Crop or split multiple pages, fine-tune cuts per page, split into a custom grid and resize paper |
+| Review and extraction | Highlight, add sticky notes, draw ink and shapes; insert text boxes and images; correct single-line text and styles; obscure areas, share annotated images, and extract page regions |
+| PDF translation | Translate the current page, selected text, or a boxed region. Read side by side or in the page, and use the offline OCR add-on for scanned text. |
+| PDF comparison (experimental) | Compare two saved PDFs, inspect text changes, and jump to the original pages; optionally check layout and graphics, with offline OCR available for scanned pages |
+| Scanning | Clean backgrounds, reduce print showing through from the other side, crop paper, straighten pages, deskew scans, and remove colored handwriting. Install offline OCR to search, copy text, and export editable documents |
+| Conversion | Convert Word, images, and Markdown to PDF; export PDF to Word, Excel, TXT, and images |
+| Printing | Preview multiple PDFs and apply one set of print settings from the File menu or File Explorer. Print multiple pages per sheet, grayscale, single- or double-sided, and odd or even pages. Impose folded booklets with left or right binding and separate front/back passes. Open the system printer properties to set the tray and paper type |
+| Document tools | Compress PDFs and images; manage passwords and permissions; inspect signatures and protection; add page numbers, headers and footers with custom fonts and colors, text/image watermarks (multi-line, with alignment and line spacing), single-page and multi-page stamps, and cross-page stamps |
 
-具体入口、快捷键和操作限制见[使用指南](docs/USAGE.md)。
+</details>
 
-从“文档 → 区域摘录”打开工具，直接在预览中逐页画框，选区仅用于本次导出；也可读取已有矩形批注或按页边距摘录。输出保留可见外观，链接和表单不再可点击或填写；加密来源需重新选择输出保护，原 PDF 保留。
+See the [user guide (中文)](docs/USAGE.md) for entry points, shortcuts, and limitations.
 
-## 视频演示
+The current source shows a tab close button even for a single PDF and returns to the home screen when it is closed. Press Esc to cancel a review tool, or hold Shift in the ellipse tool to draw a circle.
 
-75 秒了解页面整理、离线文字识别、PDF 表格转 Excel 和批注图片分享。
+## Common Workflows
+
+- **Merge open PDFs:** Use the merge-open-files command in the **Page** menu, select documents, arrange their order, and save the merged result. Unsaved page and annotation edits in the selected tabs are included; the original files and tabs are retained. The current source also offers a toolbar shortcut.
+- **Interleave two PDFs** from the **Page** menu to combine pages in A1, B1, A2, B2 order. Move B to the top to start with B. Any remaining pages follow at the end.
+- **Compare document revisions:** Choose **Tools → Compare Two PDFs (Experimental)…**, select or drop the old and new files, and inspect each difference against the original page. Save tab edits first for them to participate in the comparison. [Comparison guide (中文)](docs/PDFCOMPARE.md)
+- **Translate a PDF:** Configure a service in **File → App settings → Translation settings**, then open **View → Translation panel**. Online translation sends the requested text to the service you select. [Translation instructions (中文)](CHANGELOG.md)
+  - For a model on this computer, select **OpenAI-compatible**. For example, if LM Studio uses port 1234, enter `http://127.0.0.1:1234/v1` and the model name. Leave the API key blank unless authentication is enabled.
+  - To reuse a key after restarting, select **Save in Windows Credential Manager for next time** and save your settings. Otherwise the key lasts only for this session. HTTP connections to private network IPs support keyless access only. Use HTTPS to send a key to another computer.
+- To **export a tall image**, open **PDF to images**, choose **Combine into one tall image**, and select pages to stack at the same width. Save edits to the selected pages before exporting.
+- **Remove colored handwriting from worksheets:** From **Tools → Remove colored handwriting…**, select red, blue, or a sampled color, mark content to protect, review the preview, and save a cleaned copy. No OCR add-on is required. [Instructions and limitations (中文)](docs/USAGE.md#去除彩色笔迹)
+- **Extract parts of pages:** Press **Ctrl+Shift+R** to open **Edit → Extract regions…** and draw boxes or use existing rectangle annotations or page margins. With A4 output, drag each region into position in the thumbnail or enlarged preview. Save a copy or confirm **Overwrite current PDF**. You can also put each region on a separate page and choose whether to open a saved copy. Steps 8 and 9 of the in-app guide show how to arrange and save both sides of an ID on one sheet.
+- **Adjust reading and app preferences:** Choose **View → Reading layout and fit** or **View → Reading colors**. In **File → App settings**, choose **Shortcuts** to open the shortcut manager, **Storage management** to change file locations, or **Updates & System** for Explorer context-menu tools. In **Saving & Backup**, choose whether the first save creates a new file (the default) or overwrites the source. After saving a copy, subsequent saves continue using that copy.
+
+Enable the Explorer context-menu tools during installation to open, merge, split, or batch print PDFs, combine images into a PDF, compress images, or convert Word/Markdown to PDF directly from Explorer. On Windows 11, these commands may appear under **Show more options**. Enable them inside the app when using the portable edition. [Explorer integration (中文)](docs/USAGE.md#安装与快捷入口)
+
+The home page and the question mark menu both offer the quick start guide, feature overview and acknowledgments. The first launch takes you directly to the home page or the requested document. Contributors appear in random order, with equal recognition.
+
+## Video Demo
+
+This 75-second demo was recorded with v0.7.5. It shows page organization, offline OCR, PDF-table export to Excel, and annotated-image sharing. Some screens differ from the current app; see the features above and the changelog for later changes.
 
 https://github.com/user-attachments/assets/d4ac3a3d-a558-4e45-b97b-4613ed64aed1
 
-[下载 4K 原片（75 秒）](https://github.com/d8349565/pdf-manage/releases/download/v0.7.5/zhixu-pdf-promo-75s-4k.mp4)
+[Download the 4K original (75 seconds)](https://github.com/d8349565/pdf-manage/releases/download/v0.7.5/zhixu-pdf-promo-75s-4k.mp4)
 
-## 使用前请注意
+## Before You Use It
 
-- **保存与原件**：页面修改可撤销，但没有自动恢复草稿，请及时保存。带签名的 PDF 以只读方式保护；重要文件建议另存副本后处理。
-- **OCR 与 Word**：识别金额、编号和转换结果需要核对，暂不支持手写识别或任意复杂版面的精确恢复。PDF 转 Word 默认“保留原版式”，无需 Word，扫描页需要离线 OCR；更多选项可切换为“Word 重排”。Word 重排和 Word 转 PDF 依赖本机 Microsoft Word；PDF 导入需要 Word 2013 或更高版本。
-- **页面处理**：扫描件增强会生成图片页面，不保留原文字层，含批注、链接或表单的页暂不直接处理；单页分割后的批注和表单只保留外观，链接不再可点击。小册子手动双面请先少量试打。
-- **水印与保护**：只支持管理由纸序添加的水印；骑缝章是图片外观，不提供数字签名或验签。免密阅读的打印、复制限制依赖阅读器遵守；数字签名型及部分复杂 OFD 暂不支持，详见[格式边界](docs/USAGE.md#ofd-发票与回单)。
-- **敏感内容**：像素块和模糊仍可能被辨认，敏感内容建议使用纯色遮盖。其他页面、附件和文档属性中的相同信息需另行检查。
+- **Engineering drawings:** Reading, page organization, and annotations are supported. In-place text correction requires actual, visible, single-line horizontal text. Scanned images, outlined text, vertical or angled text, and CAD lines or dimension objects cannot be edited directly. OCR does not reconstruct an editable CAD file. [Editing limits (中文)](docs/USAGE.md#工程图纸-pdf-的编辑范围)
+- **Saving and originals:** Page edits support undo. Save your work to keep it between sessions. Edits to PDFs with recognized digital signatures are first saved to a copy that keeps the signature appearance. The signed original remains available separately.
+- **OCR and Word.** PDF-to-Word defaults to automatic layout and works without Word. Under **More options → Preserve original layout**, turn on **Enhance scanned layout** to recover missing image text and fillable tables in mixed PDFs. Install the offline recognition components when the PDF needs OCR. Check recognized amounts, identifiers, and page references in the result. Handwriting and complex layouts may require review. Word reflow and Word-to-PDF require locally installed Microsoft Word. PDF import requires Word 2013 or later.
+- **Comparison results:** PDF comparison is experimental. Review complex reflows, repeated clauses, and low-quality scans individually. Finding no differences does not prove that two documents are identical.
+- **Colored-handwriting removal:** Intended for black text on white paper. Protect body text or stamps that share the selected color. Content hidden by opaque ink may not be recoverable. When an existing OCR layer is retained, erased answers may remain searchable and copyable. This tool is unsuitable for secure redaction.
+- **Batch cropping** keeps the text layer and hides content outside the frame. Do not use it to redact sensitive information. Strong show-through removal in black-and-white scan enhancement can fade light text or pencil marks. Compare the preview with the original first.
+- **Page processing:** Scan enhancement creates image pages without the original text layer and currently does not directly process pages containing annotations, links, or forms. Scan deskewing preserves the original images and text layer, while skipping pages with annotations, stamps, or forms. Splitting pages and extracting regions preserve only the appearance of annotations and forms; they can no longer be edited or filled, and links are no longer clickable. Select output protection again for encrypted sources. Try a few sheets before printing an entire booklet with manual duplex.
+- **Watermarks and protection:** Only watermarks added by ZhiXu PDF can be managed. Stamps and cross-page stamps are images and do not provide digital signing or signature verification. Print and copy restrictions on PDFs that open without a password depend on the reader honoring them. Digitally signed OFD and some complex OFD files are unsupported; see [OFD compatibility (中文)](docs/USAGE.md#ofd-发票与回单).
+- **Sensitive content:** Pixelated or blurred content may remain recognizable. Use a solid fill for sensitive areas and separately inspect other pages, attachments, and document metadata for the same information.
 
-文档不上传。自动检查更新默认开启，每天最多向 GitHub 查询一次版本，可在“关于”中关闭。
+Documents are processed on your computer. Update checks require an internet connection and do not send document contents or file paths. Automatic checks are on by default. To see what an update check sends or to turn off automatic checks, go to **File → App settings → Updates & System**. Recent-reading history stays on your computer and can be removed or cleared from the **File** menu. It does not store opening passwords or unsaved edits.
 
-## 反馈与交流
+## Troubleshooting
 
-使用问题或功能建议请提交 [GitHub Issues](https://github.com/d8349565/pdf-manage/issues)，附上软件版本、操作步骤和报错文字。
+- **The portable edition will not start:** Extract the entire archive and keep `_internal` beside the EXE. Do not copy only `ZhiXuPDF.exe` or run it directly inside the ZIP.
+- **OCR or Word is missing.** Import the separate offline recognition components to recognize scanned text. Word-to-PDF and Word reflow require locally installed Word. Automatic layout and Preserve original layout can generate Word files independently.
+- **Downloads are slow:** Use the [Gitee release page](https://gitee.com/ldzfy/pdf-manage/releases) to download the latest package. Exit the app before installing an update. Extract portable updates into a new folder.
 
-[使用指南](docs/USAGE.md) · [OCR 说明](docs/OCR.md) · [压缩说明](docs/COMPRESSION.md) · [开发说明](docs/DEVELOPMENT.md)
+## Feedback and Documentation
 
-## 开源协议
+Report problems or suggest features through [GitHub Issues](https://github.com/d8349565/pdf-manage/issues). Include the app version, steps to reproduce, and error text.
 
-本项目自有源码基于 [MIT 许可证](LICENSE) 开源。第三方组件保留各自的许可与版权；Windows 程序组合了 PyMuPDF / MuPDF（AGPL-3.0）、PyQt6（GPL-3.0）等组件，不能把整个发行包视为仅受 MIT 约束。
+The detailed guides are currently in Chinese: [User guide](docs/USAGE.md) · [OCR](docs/OCR.md) · [Compression](docs/COMPRESSION.md) · [PDF comparison](docs/PDFCOMPARE.md).
 
-无论是否收费、是否修改，重新分发程序都须遵守适用的 AGPL/GPL 等许可，包括保留许可及版权声明，并按条款提供与程序匹配的对应源码和构建材料。商业使用本身不被这些开源许可禁止；如果无法遵守开源条款，应向相关权利人取得所需的其他授权。
+## Run from Source and Contribute
 
-新构建会将完整许可、上游声明和记录实际依赖版本及源码入口的 `SOURCES.txt` 放入 `_internal/licenses/`；缺少这些材料的旧包需要重新构建，源码说明更新不会自动补齐旧附件。正式版应用源码可从同一版本的 [Release 页面](https://github.com/d8349565/pdf-manage/releases) 下载 Source code，构建方法见 [开发说明](docs/DEVELOPMENT.md)。更多说明见 [开源许可与分发说明](packaging/licenses/THIRD-PARTY.txt)。
+Use Windows x64 and 64-bit Python; Python 3.12 is recommended. From the repository root:
 
-### 感谢开源项目
+```powershell
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe -m app
+```
 
-纸序 PDF 站在巨人的肩膀上，特别感谢以下优秀的开源项目：
+The ZhiXu PDF home screen should open. Choose the open-file action to begin. Installing dependencies for the first time requires an internet connection; the OCR add-on is still installed separately.
 
-- [PyMuPDF](https://github.com/pymupdf/PyMuPDF) (AGPL-3.0) — PDF 页面解析、渲染、整理与加密
-- [PyQt6](https://www.riverbankcomputing.com/software/pyqt/) (GPL-3.0) — 桌面图形界面与系统打印
-- [openpyxl](https://foss.heptapod.net/openpyxl/openpyxl) (MIT) — 表格导出为 Excel
-- [Python-Markdown](https://github.com/Python-Markdown/markdown) (BSD-3-Clause) — Markdown 排版转 PDF
-- [pywin32](https://github.com/mhammond/pywin32) (PSF) — Windows 右键菜单与系统原生交互
-- [RapidOCR](https://github.com/RapidAI/RapidOCR) (Apache-2.0) — 离线文字识别（可选组件）
+See the [development guide (中文)](docs/DEVELOPMENT.md) for building and checks, and the [repository maintenance guide (中文)](docs/REPOSITORY.md) for contribution scope. Issues and pull requests for fixes, documentation, and features are welcome. Keep real business documents, passwords, and personal settings out of public submissions.
+
+## License
+
+The project's own source code is licensed under [MIT](LICENSE). Third-party components retain their own licenses and copyrights. The Windows distribution combines components including PyMuPDF / MuPDF (AGPL-3.0) and PyQt6 (GPL-3.0), so the whole distribution is not covered solely by MIT.
+
+Redistribution, whether paid or free and modified or unmodified, must comply with the applicable AGPL/GPL and other licenses. This includes retaining license and copyright notices and providing corresponding source code and build materials as required. These open-source licenses do not themselves prohibit commercial use. If you cannot comply with their terms, obtain the required alternative permissions from the relevant rights holders.
+
+New builds include full license texts, upstream notices, and `SOURCES.txt`, which records actual dependency versions and source locations, under `_internal/licenses/`. Older packages missing these materials must be rebuilt; updating source documentation does not repair existing release assets. Download the matching application's **Source code** from the same-version [release page](https://github.com/d8349565/pdf-manage/releases); build instructions are in the [development guide (中文)](docs/DEVELOPMENT.md). See the [third-party licensing and distribution notes](packaging/licenses/THIRD-PARTY.txt) for more information.
+
+### Acknowledgments
+
+ZhiXu PDF builds on these open-source projects:
+
+- [PyMuPDF](https://github.com/pymupdf/PyMuPDF) (AGPL-3.0) — PDF parsing, rendering, page organization, and encryption
+- [PyQt6](https://www.riverbankcomputing.com/software/pyqt/) (GPL-3.0) — desktop interface and system printing
+- [openpyxl](https://foss.heptapod.net/openpyxl/openpyxl) (MIT) — Excel export
+- [Python-Markdown](https://github.com/Python-Markdown/markdown) (BSD-3-Clause) — Markdown layout and PDF conversion
+- [pywin32](https://github.com/mhammond/pywin32) (PSF) — Explorer integration and native Windows interaction
+- [RapidOCR](https://github.com/RapidAI/RapidOCR) (Apache-2.0) — optional offline OCR

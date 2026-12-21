@@ -1,32 +1,48 @@
 """Lightweight, reversible placement and transforms for paper images."""
+from app.i18n import tr, mark_text
 from app.themes import set_theme_style
 import base64
 import math
 import uuid
 
-from PyQt6.QtCore import QEvent, QObject, QPointF, QRectF, Qt
+from PyQt6.QtCore import QBuffer, QEvent, QIODevice, QObject, QPointF, QRectF, Qt
 from PyQt6.QtGui import QColor, QImage, QPainter, QPen, QPixmap, QTransform
 from PyQt6.QtWidgets import (QApplication, QCheckBox, QDoubleSpinBox, QFileDialog, QFrame,
                             QGraphicsDropShadowEffect, QGraphicsObject, QGraphicsPixmapItem,
                             QGridLayout, QLabel, QMessageBox, QPushButton)
 
 from app.output import OperationCancelled
-from app.pdfimages import fit_image, validate_image, MAX_IMAGE_BYTES
+from app.pdfimages import MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, fit_image, prepare_image
 from app.pdfio import PdfError
 from app.progress import run_operation
 from app.workspace import PageEdit
 
 
-def load_image_asset(path):
+def _image_preview(image):
+    return image.scaled(1024, 1024, Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation)
+
+
+def load_image_asset(path, *, allow_gif_bmp=False):
     with open(path, 'rb') as stream:
         data = stream.read(MAX_IMAGE_BYTES + 1)
-    width, height = validate_image(data)
+    data, width, height = prepare_image(data, allow_gif_bmp=allow_gif_bmp)
     image = QImage.fromData(data)
     if image.isNull():
-        raise ValueError('图片无法解码，请换一张图片。')
-    image = image.scaled(1024, 1024, Qt.AspectRatioMode.KeepAspectRatio,
-                         Qt.TransformationMode.SmoothTransformation)
-    return data, width, height, image
+        raise ValueError(tr('无法读取图片，请换一张图片。'))
+    return data, width, height, _image_preview(image)
+
+
+def _load_clipboard_image_asset(image):
+    width, height = image.width(), image.height()
+    if width * height > MAX_IMAGE_PIXELS:
+        raise ValueError(tr('图片超过 2000 万像素，请先缩小图片。'))
+    buffer = QBuffer()
+    if not buffer.open(QIODevice.OpenModeFlag.WriteOnly) or not image.save(buffer, 'PNG'):
+        raise ValueError(tr('剪贴板图片无法读取，请重新复制。'))
+    if buffer.size() > MAX_IMAGE_BYTES:
+        raise ValueError(tr('图片超过 10 MB，请先缩小图片。'))
+    return bytes(buffer.data()), width, height, _image_preview(image)
 
 
 class ImageOverlay(QGraphicsObject):
@@ -150,20 +166,21 @@ class ImageTools(QObject):
                                                                ('高', self.height, (.1, 40000), ' mm'),
                                                                ('角度', self.angle, (-180, 180), '°'))):
             layout.addWidget(QLabel(label), 0, column * 2)
-            spin.setAccessibleName('图片' + label)
+            spin.setAccessibleName(tr('图片') + label)
             spin.setKeyboardTracking(False)
             spin.setDecimals(1)
             spin.setRange(lo, hi)
             spin.setSuffix(sfx)
             spin.setMaximumWidth(86)
             layout.addWidget(spin, 0, column * 2 + 1)
-        self.lock = QCheckBox('锁定比例')
+        self.lock = QCheckBox(tr('锁定比例'))
         self.lock.setChecked(True)
         layout.addWidget(self.lock, 1, 0, 1, 4)
-        remove = QPushButton('删除')
+        remove = QPushButton(tr('删除'))
         remove.setObjectName('deleteBtn')
-        remove.setToolTip('删除图片（Delete）')
+        remove.setToolTip(tr('删除图片（Delete）'))
         remove.clicked.connect(self.delete)
+        self.host.shortcut_manager.watch_hint('image.delete', remove, '删除当前页面图片')
         layout.addWidget(remove, 1, 4, 1, 2)
         self.width.editingFinished.connect(lambda: self.apply_values('width'))
         self.height.editingFinished.connect(lambda: self.apply_values('height'))
@@ -254,25 +271,62 @@ class ImageTools(QObject):
         self.bar.show()
         self.bar.raise_()
 
-    def choose_image(self):
+    def _can_insert_image(self):
+        return (bool(self.host.ws.pages) and not self.host._saving
+                and getattr(self.host, '_task_dialog', None) is None
+                and self.host._allow_operation('content_edit'))
+
+    def _prepare_image_tool(self):
         tools = self.host.annotation_tools
-        if not tools.finish_text_box() or not self.host._allow_operation('content_edit'):
-            return
+        if not tools.finish_text_box():
+            return False
         tools.tool.setCurrentIndex(0)
         tools.cancel_move_annot()
         tools._close_inline_replace()
         tools.clear_overlay()
         tools.hover_bar.hide()
-        path, _ = QFileDialog.getOpenFileName(self.host, '插入图片', '', '图片 (*.png *.jpg *.jpeg)')
-        if not path:
+        return True
+
+    def choose_image(self):
+        if not self._can_insert_image() or not self._prepare_image_tool():
             return
+        path, _ = QFileDialog.getOpenFileName(self.host, tr('插入图片'), '', tr('图片 (*.png *.jpg *.jpeg)'))
+        if path:
+            self._place_image(lambda: load_image_asset(path))
+
+    def paste_image(self, image=None, *, immediate=False):
+        if not self._can_insert_image():
+            return False
+        if image is None:
+            image = QApplication.clipboard().image()
+        if image.isNull():
+            self.host.statusBar().showMessage(tr('剪贴板里没有图片，请先截图或复制图片。'), 6000)
+            return False
+        if not self._prepare_image_tool():
+            return False
+        return self._place_image(lambda: _load_clipboard_image_asset(image), immediate=immediate)
+
+    def _place_image(self, load_asset, *, immediate=False):
+        workspace = self.host.ws
+        index = workspace.preview_index()
+        if index is None:
+            return False
+        ref = workspace.pages[index]
+
+        def prepare(progress):
+            asset = load_asset()
+            if self.host.store.cached_annotations(ref) is None:
+                self.host.store.prepare_annotations(ref)
+            return asset
+
         self.clear()
         try:
-            data, width, height, image = run_operation(self.host, '读取图片', lambda progress: load_image_asset(path))
-            index = self.host.ws.preview_index()
-            if index is None:
-                return
-            self.index, self.ref = index, self.host.ws.pages[index]
+            data, width, height, image = run_operation(self.host, tr('读取图片'), prepare)
+            if (self.host.ws is not workspace or workspace.preview_index() != index
+                    or workspace.pages[index] is not ref or not self.view.isVisible()):
+                self.host.statusBar().showMessage(tr('页面已改变，请重新插入图片。'), 6000)
+                return False
+            self.index, self.ref = index, ref
             bounds = self.bounds()
             factor = min((bounds[2] - bounds[0]) * .5 / width, (bounds[3] - bounds[1]) * .5 / height)
             self.settings = dict(version=1, cx=(bounds[0] + bounds[2]) / 2,
@@ -281,16 +335,24 @@ class ImageTools(QObject):
             self.pending = base64.b64encode(data).decode('ascii')
             self.identifier = 'zhixu-image-' + uuid.uuid4().hex
             self.image = image
+            if immediate:
+                self.settings = fit_image(self.settings, bounds)
+                placed = self.commit()
+                if not placed:
+                    self.clear()
+                return placed
             self.update_overlay()
             self.view.setFocus()
             self.view.viewport().setCursor(Qt.CursorShape.CrossCursor)
-            self.host.statusBar().showMessage('在当前页点击放置图片；Esc 取消。', 6000)
+            self.host.statusBar().showMessage(tr('在当前页点击放置图片；Esc 取消。'), 6000)
+            return True
         except (OSError, ValueError, PdfError, OperationCancelled) as exc:
             self.clear()
             if not isinstance(exc, OperationCancelled):
-                QMessageBox.information(self.host, '图片未插入', str(exc))
+                QMessageBox.information(self.host, tr('图片未插入'), str(exc))
+            return False
 
-    def select_image(self, index, item):
+    def select_image(self, index, item, *, background=None):
         if not self.host._allow_operation('content_edit'):
             return False
         self.clear()
@@ -298,8 +360,9 @@ class ImageTools(QObject):
             self.host.go_to_page(index + 1, reveal=False)
         ref = self.host.ws.pages[index]
         try:
+            width = self.host._preview_render_width()
             image, background = run_operation(self.host, '准备图片编辑', lambda progress:
-                self.host.store.image_editor_preview(ref, item['id'], self.host._preview_render_width()))
+                self.host.store.image_editor_preview(ref, item['id'], width, background=background))
             if index >= len(self.host.ws.pages) or self.host.ws.pages[index] is not ref:
                 raise ValueError('页面已改变，请重新选择图片。')
             self.index, self.ref, self.identifier = index, ref, item['id']
@@ -313,6 +376,7 @@ class ImageTools(QObject):
                                                             rect.height() / background.height()))
             self.view.scene().addItem(self.backdrop)
             self.host.text_selection.clear()
+            self.host.annotation_tools.clear_selection()
             self.host.annotation_tools.hover_bar.hide()
             self.update_overlay()
             self.view.setFocus()
@@ -320,7 +384,7 @@ class ImageTools(QObject):
         except (ValueError, PdfError, OperationCancelled) as exc:
             self.clear()
             if not isinstance(exc, OperationCancelled):
-                QMessageBox.information(self.host, '图片未选中', str(exc))
+                QMessageBox.information(self.host, tr('图片未选中'), str(exc))
             return False
 
     def hit(self, point):
@@ -373,28 +437,34 @@ class ImageTools(QObject):
         candidate = ref.edited(edit)
         self.committing = True
         try:
+            width = self.host._preview_render_width()
+            # For a new stamp the previous frame is exactly the image-free page.
+            # Never reuse a thumbnail, a different zoom or a stale revision.
+            background = None
+            if was_pending and ref.render_key in self.host._reader_image_keys:
+                background = self.host._page_images.get(ref.render_key)
             image = run_operation(self.host, '应用图片修改', lambda progress:
-                self.host.store.render_qimage(candidate, self.host._preview_render_width()))
+                self.host.store.render_qimage(candidate, width, reader=True))
             if index >= len(self.host.ws.pages) or self.host.ws.pages[index] is not ref:
                 raise ValueError('页面已改变，图片修改未应用。')
-            self.host._cache_page_image(candidate.render_key, image)
+            self.host._cache_page_image(candidate.render_key, image, persist=False)
             self.host.ws.edit_page(index, edit, '删除图片' if delete else '插入图片' if was_pending else '调整图片',
                                    prepared=candidate)
             self.ref = candidate
             self.pending = None
+            self.host._undo_refresh_timer.stop()
             self.host.refresh()
             if delete:
                 self.clear()
             elif was_pending:
-                # Selection prepares its image-free backdrop only once, never during dragging.
                 item = dict(id=identifier, image_settings=dict(self.settings))
                 self.committing = False
-                self.select_image(index, item)
-            self.host.statusBar().showMessage('图片修改已应用；Ctrl+Z 撤销，Ctrl+S 保存。', 5000)
+                self.select_image(index, item, background=background)
+            self.host.statusBar().showMessage(self.host.shortcut_manager.describe(mark_text('图片修改已应用；Ctrl+Z 撤销，Ctrl+S 保存。')), 5000)
             return True
         except (ValueError, PdfError, OperationCancelled) as exc:
             if not isinstance(exc, OperationCancelled):
-                QMessageBox.information(self.host, '图片修改未应用', str(exc))
+                QMessageBox.information(self.host, tr('图片修改未应用'), str(exc))
             return False
         finally:
             self.committing = False
@@ -453,7 +523,7 @@ class ImageTools(QObject):
                 else:
                     self.clear()
                 return True
-            if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and not self.pending:
+            if self.host.shortcut_manager.matches('image.delete', event) and not self.pending:
                 self.delete()
                 return True
         if (watched is not self.view.viewport() or kind not in

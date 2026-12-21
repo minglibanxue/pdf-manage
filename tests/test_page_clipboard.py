@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pymupdf as p
 import pytest
+from PyQt6 import sip
 from PyQt6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl, QThreadPool
 from PyQt6.QtGui import QColor, QDropEvent, QImage, QKeySequence
 from PyQt6.QtTest import QTest
@@ -11,6 +12,7 @@ from PyQt6.QtWidgets import QApplication, QLineEdit, QMenu, QMessageBox
 from app import pageclipboard
 from app.output import OperationCancelled
 from app.pageclipboard import read_pages
+from app.pdfimages import image_settings
 from app.pdfio import PdfStore
 from app.ui import MainWindow
 from app.workspace import PageEdit, Workspace
@@ -48,9 +50,9 @@ def host(qapp,monkeypatch):
         return original(state['mime'])
     monkeypatch.setattr(pageclipboard,'read_pages',fake_clipboard)
     original_write=pageclipboard.write_pages
-    def fake_write(pages):
+    def fake_write(pages, **kwargs):
         state['writes']+=1
-        return original_write(pages,set_mime=lambda mime:state.update(mime=mime))
+        return original_write(pages,set_mime=lambda mime:state.update(mime=mime),**kwargs)
     monkeypatch.setattr(pageclipboard,'write_pages',fake_write)
     warnings=[]
     monkeypatch.setattr(QMessageBox,'warning',lambda *args:warnings.append(args[-1]))
@@ -61,6 +63,66 @@ def host(qapp,monkeypatch):
     for tab in window._tabs:
         tab.ws.reset()
     window.store.close_all(); window.close(); qapp.processEvents()
+
+
+@pytest.mark.parametrize('close_first', [False, True])
+def test_replaced_page_clipboard_releases_closed_source_without_reading_clipboard(host,tmp_path,qapp,close_first):
+    window,state,_ = host
+    source = tmp_path / 'copied.pdf'; pdf(source, 2)
+    window.open_files_in_tabs([str(source)])
+    window.ws.set_selection([0], current=0)
+    assert window.copy_pages()
+    sid = window._page_copy.pages[0].source_id
+    if close_first:
+        assert window.close_tab(window._active_tab_id)
+        assert sid in window.store._sources
+    previous = state['mime']
+    state['mime'] = QMimeData(); state['mime'].setText('replacement text')
+    sip.delete(previous)
+    if not close_first:
+        assert window.close_tab(window._active_tab_id)
+    qapp.processEvents()
+    assert window._page_copy is None and sid not in window.store._sources
+    assert state['reads'] == 0
+
+
+def test_copying_again_keeps_new_snapshot_when_previous_mime_is_destroyed(host,tmp_path,monkeypatch):
+    window,state,_ = host
+    source = tmp_path / 'copied-again.pdf'; pdf(source, 2)
+    window.open_files_in_tabs([str(source)])
+    window.ws.set_selection([0], current=0)
+    assert window.copy_pages()
+    previous = state['mime']
+    original_write = pageclipboard.write_pages
+    def replace_copy(pages, **kwargs):
+        sip.delete(previous)
+        return original_write(pages, **kwargs)
+    window.ws.set_selection([1], current=1)
+    monkeypatch.setattr(pageclipboard, 'write_pages', replace_copy)
+    assert window.copy_pages()
+    assert window._page_copy.pages[0].source_page == 1
+    assert window.paste_pages() and len(window.ws.pages) == 3
+
+
+def test_clipboard_replacement_waits_for_import_before_releasing_sources(host,tmp_path,qapp):
+    window,state,_ = host
+    source = tmp_path / 'copied-busy.pdf'; pdf(source)
+    window.open_files_in_tabs([str(source)])
+    assert window.copy_pages()
+    sid = window._page_copy.pages[0].source_id
+    assert window.close_tab(window._active_tab_id)
+    incoming = tmp_path / 'incoming.pdf'; pdf(incoming)
+    pages = window.store.load(str(incoming))
+    window._task_dialog = object()
+    previous = state['mime']; state['mime'] = QMimeData(); sip.delete(previous)
+    qapp.processEvents()
+    assert sid in window.store._sources and pages[0].source_id in window.store._sources
+    window.ws.open_replace(pages, str(incoming))
+    del window._task_dialog
+    window._clipboard_cleanup_timer.stop()
+    window._release_clipboard_sources()
+    assert sid not in window.store._sources and pages[0].source_id in window.store._sources
+    assert state['reads'] == 0
 
 
 def test_file_order_takes_precedence_over_bitmap_and_cut_marker(tmp_path,qapp):
@@ -108,6 +170,47 @@ def test_ctrl_v_inserts_file_batch_after_selection_and_undoes_once(host,tmp_path
     window.ws.undo_stack.undo(); assert len(window.ws.pages)==4
     window.ws.undo_stack.redo(); assert len(window.ws.pages)==7
     assert all(path.read_bytes()==data for path,data in originals.items()) and not warnings
+
+
+def test_ctrl_v_places_bitmap_on_current_review_page_or_inserts_a_new_page(host, tmp_path, qapp, monkeypatch):
+    window, state, warnings = host
+    base = tmp_path / 'base.pdf'
+    pdf(base, 2)
+    window.open_files_in_tabs([str(base)])
+    window.open_annotation_tools()
+    window.go_to_page(2)
+    window.preview_view.setFocus()
+    qapp.processEvents()
+    before = tuple(window.ws.pages)
+    state['mime'].setImageData(bitmap())
+    monkeypatch.setattr(QApplication, 'clipboard', lambda: pytest.fail('Unexpected system clipboard access'))
+    monkeypatch.setattr(QMessageBox, 'information', lambda *args: pytest.fail(args[-1]))
+
+    QTest.keyClick(window.preview_view, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+    assert state['reads'] == 1 and len(window.ws.pages) == 2 and window.ws.pages[0] is before[0]
+    edit, = window.ws.pages[1].edits
+    assert edit.kind == 'image'
+    assert window.image_tools.identifier == edit.annotation_id and window.image_tools.pending is None
+    settings = dict(edit.details)
+    assert (settings['cx'], settings['cy']) == (150, 200)
+
+    output = tmp_path / 'review-paste.pdf'
+    window._write_pdf(list(window.ws.pages), str(output), 'Generated review paste')
+    with p.open(output) as saved:
+        assert len(saved) == 2
+        page = saved[1]
+        assert image_settings(page, next(page.annots())) is not None
+
+    window.ws.undo_stack.undo()
+    assert tuple(window.ws.pages) == before
+
+    window.set_work_mode(1)
+    window.activateWindow()
+    window.arrange_view.setFocus()
+    qapp.processEvents()
+    QTest.keyClick(window.arrange_view, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+    assert state['reads'] == 2 and tuple(window.ws.pages[:2]) == before
+    assert len(window.ws.pages) == 3 and not window.ws.pages[2].edits and not warnings
 
 
 def test_paste_into_empty_workspace_combines_files_in_one_tab(host,tmp_path):
@@ -220,8 +323,15 @@ def test_missing_file_is_checked_by_background_import(host,tmp_path):
     assert not window.paste_pages() and tuple(window.ws.pages)==before and warnings
 
 
-def test_text_editor_keeps_paste_shortcut_without_reading_system_clipboard(host,qapp):
+@pytest.mark.parametrize('review', [False, True])
+def test_text_editor_keeps_paste_shortcut_without_reading_system_clipboard(host,qapp,tmp_path,review):
     window,state,_=host
+    if review:
+        base = tmp_path / 'base.pdf'
+        pdf(base)
+        window.open_files_in_tabs([str(base)])
+        window.open_annotation_tools()
+    before = tuple(window.ws.pages)
     class Editor(QLineEdit):
         received=False
         def keyPressEvent(self,event):
@@ -230,7 +340,7 @@ def test_text_editor_keeps_paste_shortcut_without_reading_system_clipboard(host,
             super().keyPressEvent(event)
     editor=Editor(window);editor.setGeometry(400,180,240,40);editor.show();editor.setFocus();qapp.processEvents()
     QTest.keyClick(editor,Qt.Key.Key_V,Qt.KeyboardModifier.ControlModifier);qapp.processEvents()
-    assert editor.received and state['reads']==0 and not window.ws.pages
+    assert editor.received and state['reads']==0 and tuple(window.ws.pages) == before
 
 
 def test_dragging_whitespace_does_not_turn_rubber_band_selection_into_paste_gap(host,tmp_path,qapp):
@@ -252,6 +362,7 @@ def test_copy_selected_pages_to_same_file_is_a_stable_editable_snapshot(host,tmp
     original_bytes=path.read_bytes()
     window.open_files_in_tabs([str(path)]);window.act_pages.setChecked(True)
     window.ws.set_selection([0,2],current=2);window.rotate(90);window._sync_selection()
+    window.immersive.auto_action.setChecked(False)
     window.activateWindow();window.left_view.setFocus();qapp.processEvents()
     QTest.keyClick(window.left_view,Qt.Key.Key_C,Qt.KeyboardModifier.ControlModifier);qapp.processEvents()
     assert state['writes']==1 and len(window._page_copy.pages)==2

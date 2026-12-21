@@ -74,7 +74,7 @@ def test_raster_geometry_order_pixels_and_original_preserved(tmp_path, rotation,
 
 
 @pytest.mark.parametrize('signature', ['unknown', 'present'])
-def test_readonly_signature_has_safe_copy_route_without_unlocking_original(tmp_path, signature):
+def test_signature_allows_a_safe_image_copy(tmp_path, signature):
     from app.pdfstructure import signature_state
     source, target = tmp_path / 'signed.pdf', tmp_path / 'copy.pdf'
     make_pdf(source, signature=signature)
@@ -83,8 +83,8 @@ def test_readonly_signature_has_safe_copy_route_without_unlocking_original(tmp_p
     try:
         pages = store.load(str(source))
         assert store._source(pages[0].source_id).safety.signature == signature
-        assert store.operation_reason(pages, 'modify')
-        assert store.operation_reason(pages, 'copy')
+        assert bool(store.operation_reason(pages, 'modify')) == (signature == 'unknown')
+        assert bool(store.operation_reason(pages, 'copy')) == (signature == 'unknown')
         assert not store.operation_reason(pages, 'raster_copy')
         rasterize_pdf(store, pages, target)
         with p.open(target) as doc:
@@ -95,7 +95,6 @@ def test_readonly_signature_has_safe_copy_route_without_unlocking_original(tmp_p
         copied = store.load(str(target))
         assert not store.operation_reason(copied, 'modify')
         assert source.read_bytes() == before
-        assert store.operation_reason(pages, 'modify')
     finally:
         store.close_all()
 
@@ -255,6 +254,8 @@ def test_panel_preferences_restore_user_choices_while_empty_and_reset_only_ui(qa
     monkeypatch.setattr(ui, 'QSettings', factory)
     first = ui.MainWindow()
     try:
+        # Auto-hide reflects the momentary overlay. Pinning makes visibility a saved choice.
+        first.immersive.auto_action.trigger()
         first.act_pages.setChecked(True)
         first.act_tools.setChecked(True)
         first.sidebar_mode.setCurrentIndex(1)
@@ -267,7 +268,10 @@ def test_panel_preferences_restore_user_choices_while_empty_and_reset_only_ui(qa
         assert second.act_pages.isChecked() and second.act_tools.isChecked()
         assert second.sidebar_mode.currentIndex() == 1 and second.export_tools.currentIndex() == tool_index
         assert not second.left_panel.isVisible() and not second.tools_panel.isVisible()
-        second.reset_ui_preferences()
+        reset = second._shortcut_actions['view.reset']
+        assert reset in second.view_menu.actions()
+        reset.trigger()
+        assert second.immersive.auto_action.isChecked()
         assert not second.act_pages.isChecked() and not second.act_tools.isChecked()
         assert factory().value('storage/ocr') == str(tmp_path / 'keep-models')
     finally:
@@ -285,14 +289,25 @@ def test_unknown_signature_ui_exposes_recovery_and_keeps_destructive_actions_dis
         window.ws.open_replace(pages, str(source))
         window.refresh()
         assert window.raster_action.isEnabled() and window.editable_action.isEnabled()
-        assert not window.protection_copy_button.isHidden()
         assert not window.save_action.isEnabled() and not window.delete_action.isEnabled()
         calls = []
         monkeypatch.setattr(window, 'rasterize_document', lambda *args, **kwargs: calls.append(kwargs))
-        window.editable_copy()
+        window.editable_action.trigger()
         assert calls == [dict(recovery=True)]
     finally:
         close_window(window, qapp)
+
+
+@pytest.mark.parametrize('selected,recovery', [([], False), ([1], False), ([0, 1, 2], False), ([0, 2], True)])
+def test_raster_defaults_to_all_without_partial_multi_selection_or_in_recovery(qapp, tmp_path, selected, recovery):
+    from app.rasterui import RasterDialog
+
+    dialog = RasterDialog(3, 1, selected, tmp_path / 'source.pdf', recovery=recovery)
+    try:
+        assert dialog.scope.currentData() == 'all'
+        assert dialog.indices() == [0, 1, 2]
+    finally:
+        dialog.close()
 
 
 def test_raster_dialog_ranges_and_collision_prevention(qapp, tmp_path):
@@ -306,7 +321,11 @@ def test_raster_dialog_ranges_and_collision_prevention(qapp, tmp_path):
             dialog.quality.setCurrentIndex(index)
             assert dialog.options() == RasterOptions(*expected)
         assert dialog.output.text().endswith('source_影像副本_2.pdf')
+        assert dialog.indices() == [1, 4]
+        assert dialog.scope.toolTip() == '2, 5'
+        dialog.scope.setCurrentIndex(0)
         assert dialog.indices() == list(range(6))
+        assert not dialog.scope.toolTip()
         dialog.scope.setCurrentIndex(1)
         assert dialog.indices() == [2]
         dialog.scope.setCurrentIndex(2)

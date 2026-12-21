@@ -5,6 +5,7 @@ import sys
 from PyInstaller.building.api import COLLECT, EXE, PYZ
 from PyInstaller.building.build_main import Analysis
 from PyInstaller.utils.hooks import collect_submodules
+from PyQt6.QtCore import QLibraryInfo
 from PyInstaller.utils.win32.versioninfo import (
     FixedFileInfo, StringFileInfo, StringStruct, StringTable,
     VarFileInfo, VarStruct, VSVersionInfo,
@@ -13,8 +14,13 @@ from PyInstaller.utils.win32.versioninfo import (
 ROOT = Path(SPECPATH).resolve()
 sys.path.insert(0, str(ROOT))
 from app import APP_IS_PRERELEASE, APP_NAME, APP_SLUG, APP_VERSION_PARTS, __version__
+from app.i18n import LANGUAGES
 sys.path.insert(0, str(ROOT / "packaging"))
 from license_bundle import collect_license_data
+
+QT_TRANSLATIONS = {
+    f"qtbase_{language.replace('-', '_')}.qm" for language in LANGUAGES if language not in ('auto', 'en')
+}
 
 VERSION_PARTS = APP_VERSION_PARTS
 if len(VERSION_PARTS) != 3 or any(v < 0 or v > 65535 for v in VERSION_PARTS):
@@ -117,7 +123,9 @@ def keep_data(item) -> bool:
     hay = _hay(item)
     if any(tok in hay for tok in DROP):
         return False
-    if "translations" in hay or "/qml/" in hay:
+    if "translations" in hay:
+        return Path(item[0]).name in QT_TRANSLATIONS
+    if "/qml/" in hay:
         return False
     return True
 
@@ -135,7 +143,16 @@ a = Analysis(
            # 只选择应用资源，不把目录内的其他本机文件一起打包。
            (str(ROOT / "app" / "assets" / "app.png"), "app/assets"),
            (str(ROOT / "app" / "assets" / "pdf.svg"), "app/assets"),
+           (str(ROOT / "docs" / "features.html"), "docs"),
            (str(ROOT / "packaging" / "licenses"), "licenses")]
+          + [(str(ROOT / "app" / "assets" / "quickstart" / name), "app/assets/quickstart")
+             for name in ("home.png", "zoom.png", "reading.png", "arrange.png", "sidebar.png", "ocr-install.png", "ocr-run.png",
+                          "crop-select.png", "crop-place.png")]
+          + [(str(path), 'app/locales') for path in sorted((ROOT / 'app' / 'locales').glob('*.json'))
+             if path.stem in ('en', 'zh-TW', 'ja', 'ko', 'de', 'fr', 'es')]
+          + [(str(Path(QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)) / name), 'PyQt6/Qt6/translations')
+             for name in sorted(QT_TRANSLATIONS)
+             if (Path(QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)) / name).is_file()]
           + collect_license_data(ROOT)
           + ([(str(DONATION_IMAGE), "app/assets")] if DONATION_IMAGE.is_file() else []),
     hiddenimports=collect_submodules("app")
@@ -161,6 +178,11 @@ a = Analysis(
         "pywintypes",
         "win32api",
         "win32con",
+        "win32cred",
+        # CredRead converts LastWritten through this dynamically imported module.
+        "win32timezone",
+        "win32crypt",
+        "win32gui",
         "win32job",
         "win32process",
     ],

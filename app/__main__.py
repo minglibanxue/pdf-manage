@@ -9,6 +9,11 @@ mark("python_entry")
 # Python 3.8+ already marks this process DPI-aware. Qt 6 then tries
 # PER_MONITOR_AWARE_V2 and Windows returns Access Denied.
 if sys.platform == "win32":
+    if not getattr(sys, "frozen", False):
+        # Source PyQt includes an OpenSSL plugin. Keep unrelated DLLs on PATH
+        # out of its loader search, matching the packaged Schannel setup.
+        from ctypes import windll
+        windll.kernel32.SetDefaultDllDirectories(0x1000)  # LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
     os.environ.setdefault("QT_QPA_PLATFORM", "windows:dpiawareness=2")
 
 from PyQt6.QtCore import QTimer, Qt, QtMsgType, qInstallMessageHandler
@@ -16,6 +21,7 @@ from PyQt6.QtGui import QGuiApplication, QIcon
 from PyQt6.QtWidgets import QApplication
 
 from app import APP_NAME, APP_ORGANIZATION, __version__
+from app.i18n import tr
 from app.themes import initialize_theme, set_theme_style
 
 
@@ -98,10 +104,16 @@ def main() -> None:
         prepare_profile()
     except OSError as exc:
         from PyQt6.QtWidgets import QMessageBox
-        QMessageBox.critical(None, '数据目录无法使用', str(exc))
+        QMessageBox.critical(None, tr('数据目录无法使用'), str(exc))
         raise SystemExit(1)
     from app.runtime import preferences
-    initialize_theme(preferences())
+    from app.i18n import initialize_language
+    prefs = preferences()
+    initialize_language(prefs, app)
+    app.setApplicationDisplayName(tr(APP_NAME))
+    initialize_theme(prefs)
+    from app.shortcuts import get_manager
+    get_manager()
     image_mode = {'--images-to-pdf': 'pdf', '--compress-image': 'compress'}.get(sys.argv[1] if len(sys.argv) > 1 else '')
     if image_mode:
         from app.imagequick import ImageQuickDialog
@@ -109,40 +121,46 @@ def main() -> None:
         win = ImageQuickDialog(sys.argv[2:], image_mode)
         win.show()
         sys.exit(app.exec())
-    if len(sys.argv) > 1 and sys.argv[1] in ("--pdf-shell-server", "--image-pdf-shell-server"):
+    shell_modes = {"--pdf-open-shell-server": "open", "--pdf-shell-server": "merge", "--image-pdf-shell-server": "images",
+                   "--word-shell-server": "word", "--pdf-print-shell-server": "print"}
+    if len(sys.argv) > 1 and sys.argv[1] in shell_modes:
         from PyQt6.QtWidgets import QMessageBox
         try:
             from app.pdfshell import serve
-            mode = "images" if sys.argv[1] == "--image-pdf-shell-server" else "merge"
+            mode = shell_modes[sys.argv[1]]
             clsid = None
             if '--context-id' in sys.argv:
                 from app.contextmenus import registration_plan
                 position = sys.argv.index('--context-id')
                 clsid = sys.argv[position + 1] if position + 1 < len(sys.argv) else ''
                 plan = registration_plan(sys.executable)
-                if clsid != (plan.image_clsid if mode == "images" else plan.clsid):
-                    raise ValueError('此右键入口的位置已改变，请从“文件 → 右键快捷工具”修复。')
+                expected = {"open": plan.open_clsid, "merge": plan.clsid, "images": plan.image_clsid,
+                            "word": plan.word_clsid, "print": plan.print_clsid}[mode]
+                if clsid != expected:
+                    raise ValueError(tr('此右键入口的位置已改变，请从“文件 → 应用设置 → 更新与系统集成 → 右键快捷工具”修复。'))
             code = serve(app, clsid=clsid, mode=mode)
         except Exception as exc:
             from app.runtime import portable_root
-            hint = ('请从“文件 → 右键快捷工具”修复此版本的菜单。' if portable_root() else
-                    '请重新运行安装程序，并勾选右键快捷工具。')
-            QMessageBox.critical(None, "右键入口无法启动", f"{hint}\n{exc}")
+            hint = (tr('请从“文件 → 应用设置 → 更新与系统集成 → 右键快捷工具”修复此版本的菜单。') if portable_root() else
+                    tr('请重新运行安装程序，并勾选右键快捷工具。'))
+            QMessageBox.critical(None, tr('右键入口无法启动'), f"{hint}\n{exc}")
             code = 1
         sys.exit(code)
     shell_mode = {"--split-pdf": "split", "--merge-pdf": "merge"}.get(sys.argv[1] if len(sys.argv) > 1 else "")
+    force_new_window = "--new-window" in sys.argv[1:]
     paths = sys.argv[2:] if shell_mode else startup_pdf_paths(sys.argv)
     router = None
     if not shell_mode and (len(sys.argv) < 2 or sys.argv[1] not in ('--word-to-pdf', '--markdown-to-pdf')):
-        from app.instance import InstanceRouter
-        from PyQt6.QtWidgets import QMessageBox
-        try:
-            router = InstanceRouter(app)
-            if not router.start_or_forward(paths):
-                return
-        except (RuntimeError, OSError) as exc:
-            QMessageBox.warning(None, '无法打开文件', str(exc))
-            sys.exit(1)
+        from app.instance import InstanceRouter, opens_in_new_window
+        if not force_new_window and not opens_in_new_window(prefs):
+            from PyQt6.QtWidgets import QMessageBox
+            try:
+                router = InstanceRouter(app)
+                if not router.start_or_forward(paths):
+                    return
+            except (RuntimeError, OSError) as exc:
+                QMessageBox.warning(None, tr('无法打开文件'), str(exc))
+                sys.exit(1)
     app.setWindowIcon(_window_icon())
     if paths:
         _start_pdf_warmup()
@@ -160,16 +178,18 @@ def main() -> None:
         set_theme_style(win, STYLESHEET)
         win.show()
         sys.exit(app.exec())
-    win = MainWindow(opening_paths=paths)
+    win = MainWindow(opening_paths=paths, resume_last=not force_new_window)
     if router is not None:
         try:
             router.attach(win)
+            win._instance_router = router
         except RuntimeError as exc:
-            QMessageBox.warning(win, '无法打开文件', str(exc))
+            QMessageBox.warning(win, tr('无法打开文件'), str(exc))
             win.close()
             sys.exit(1)
     if not paths:
         win.first_painted.connect(_start_pdf_warmup, Qt.ConnectionType.QueuedConnection)
+    # The home page offers the guide and acknowledgements without blocking a document.
     win.show()
     mark("window_shown")
     win.updates.start()

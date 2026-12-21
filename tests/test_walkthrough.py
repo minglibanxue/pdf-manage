@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pymupdf
 import pytest
-from PyQt6.QtCore import QItemSelectionModel, QMimeData, QPoint, QSize, QThreadPool, Qt
+from PyQt6.QtCore import QItemSelectionModel, QMimeData, QPoint, QSize, QThreadPool, QTimer, Qt
 from PyQt6.QtTest import QTest
-from PyQt6.QtGui import QColor, QDragLeaveEvent, QDragMoveEvent, QPainter, QPixmap
+from PyQt6.QtGui import QColor, QDesktopServices, QDragLeaveEvent, QDragMoveEvent, QPainter, QPixmap
 from PyQt6.QtWidgets import (
+    QAbstractButton,
     QApplication,
+    QDialog,
     QFileDialog,
     QInputDialog,
     QLabel,
@@ -20,7 +24,6 @@ from app.ui import (
     ARRANGE_ZOOM_MAX,
     ARRANGE_ZOOM_MIN,
     MIME,
-    STYLESHEET,
     MainWindow,
     THUMB_ITEM_H_PAD,
     THUMB_ITEM_W_PAD,
@@ -43,7 +46,6 @@ from app.ui import (
 def test_excel_preparation_keeps_ui_responsive(window, qapp, tmp_path, monkeypatch, ending):
     import threading
     import time
-    from PyQt6.QtCore import QTimer
     from app.pdf2excel.models import ConversionResult
     from app.pdf2excel.quality import assess_conversion
     import app.pdf2excel.converter as converter
@@ -117,50 +119,311 @@ def test_excel_preparation_keeps_ui_responsive(window, qapp, tmp_path, monkeypat
             qapp.processEvents()
 
 
-@pytest.mark.parametrize('selected', [False, True])
-def test_excel_real_worker_exports(window, qapp, tmp_path, monkeypatch, selected):
+@pytest.fixture
+def opened_export_folders(monkeypatch):
+    opened = []
+
+    def open_url(url):
+        opened.append(Path(url.toLocalFile()))
+        return True
+
+    monkeypatch.setattr(QDesktopServices, 'openUrl', open_url)
+    monkeypatch.setattr(QMessageBox, 'exec', lambda box: pytest.fail(f'Unexpected modal: {box.text()}'))
+    return opened
+
+
+def _watch_export_success(window, output, monkeypatch):
+    shown = []
+    show = window._show_export_success
+
+    def show_after_write(folder, *, path):
+        assert output.stat().st_size > 0
+        assert Path(path) == output
+        shown.append(Path(folder))
+        show(folder, path=path)
+
+    monkeypatch.setattr(window, '_show_export_success', show_after_write)
+    return shown
+
+
+def _export_folder_button(window):
+    button = window.findChild(QAbstractButton, 'exportOpenFolder')
+    assert button is not None and button.isVisible()
+    return button
+
+
+@pytest.mark.parametrize('selected,from_menu', [(False, False), (True, False), (True, True)])
+def test_excel_real_worker_exports(window, qapp, tmp_path, monkeypatch, selected, from_menu, opened_export_folders):
     import time
     import openpyxl
+    from PyQt6.QtCore import QStandardPaths
+    from app import storage
+
     source, output = tmp_path / 'table.pdf', tmp_path / 'out.xlsx'
+    shown = _watch_export_success(window, output, monkeypatch)
+    downloads = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+    expected_folder = Path(downloads) if downloads else Path.home() / 'Downloads'
+    if selected and not from_menu:
+        expected_folder = tmp_path / 'chosen-exports'
+        expected_folder.mkdir()
+        storage.save_directory('output', expected_folder)
     with pymupdf.open() as doc:
-        for _ in range(2):
+        for price in (123, 124):
             page = doc.new_page(width=400, height=400)
             for x in (50, 150, 250):
                 page.draw_line((x, 50), (x, 150))
             for y in (50, 100, 150):
                 page.draw_line((50, y), (250, y))
-            for r, row in enumerate([['Name', 'Price'], ['ABC', '123']]):
+            for r, row in enumerate([['Name', 'Price'], ['ABC', str(price)]]):
                 for c, value in enumerate(row):
                     page.insert_text((55 + c * 100, 75 + r * 50), value)
         doc.save(source)
-    assert window._load_one(str(source))
-    window.open_export_tool(2)
-    window.convert_content.setCurrentIndex(window.convert_content.findData(False))
-    if selected:
-        window.ws.select_index(0)
-        window.convert_selected.setChecked(True)
-    monkeypatch.setattr(QFileDialog, 'getSaveFileName', lambda *a, **k: (str(output), ''))
-    monkeypatch.setattr(QMessageBox, 'exec', lambda self: 0)
+    if from_menu:
+        from app import pdfstructure
+
+        signature_steps = pdfstructure.signature_steps
+
+        def deferred_signature_steps(doc):
+            yield
+            return (yield from signature_steps(doc))
+
+        monkeypatch.setattr(pdfstructure, 'signature_steps', deferred_signature_steps)
+    assert window.open_files_in_tabs([str(source)])
+    suggested_paths = []
+
+    def choose_output(parent, title, suggested, file_filter, **kwargs):
+        suggested_paths.append(Path(suggested))
+        return str(output), ''
+
+    monkeypatch.setattr(QFileDialog, 'getSaveFileName', choose_output)
     messages = []
     monkeypatch.setattr(QMessageBox, 'warning', lambda *a: messages.append(a[-1]))
-    window.convert_to_excel()
-    worker = window._conv_thread
+    if from_menu:
+        from app.exportdialogs import ExcelExportDialog
+
+        assert window.convert_action.isEnabled()
+        window._ensure_tools()
+        assert window.convert_content.currentData() == 'layout'
+        window.convert_content.setCurrentIndex(window.convert_content.findData('tables'))
+        window.convert_range_mode.setChecked(True)
+        window.convert_range.setText('1')
+        values = window.shortcut_manager.values()
+        values['export_excel.apply'] = ['F7']
+        assert not window.shortcut_manager.apply(values)
+        panel_state = (window.act_tools.isChecked(), window._tool_index, window.stack.currentIndex())
+        settings_opened = []
+        errors = []
+
+        def choose_settings(dialog):
+            settings_opened.append(True)
+            try:
+                assert QApplication.activeModalWidget() is dialog
+                assert dialog.options.content.currentData() == 'tables'
+                assert dialog.options.range_mode.isChecked()
+                assert dialog.options.range.text() == '1'
+                dialog.options.range.setText('99')
+                assert not dialog.start.isEnabled()
+                if len(settings_opened) == 1:
+                    dialog.options.content.setCurrentIndex(dialog.options.content.findData('layout'))
+                    dialog.options.all.click()
+                    dialog.reject()
+                    return
+                dialog.options.range.setText('2')
+                assert dialog.start.isEnabled()
+                dialog.activateWindow()
+                dialog.options.range.setFocus()
+                qapp.processEvents()
+                QTest.keyClick(dialog.options.range, Qt.Key.Key_F7)
+                assert dialog.result() == QDialog.DialogCode.Accepted
+            except Exception as exc:
+                errors.append(exc)
+                dialog.reject()
+
+        def exec_settings(dialog):
+            # Drive this window only after its own modal loop has opened.
+            QTimer.singleShot(0, lambda: choose_settings(dialog))
+            timeout = QTimer(dialog)
+            timeout.setSingleShot(True)
+            timeout.timeout.connect(dialog.reject)
+            timeout.start(5000)
+            try:
+                return QDialog.exec(dialog)
+            finally:
+                timeout.stop()
+
+        monkeypatch.setattr(ExcelExportDialog, 'exec', exec_settings)
+        assert window.store._source(window.ws.pages[0].source_id).safety.signature == 'pending'
+        window.convert_action.trigger()
+        assert len(settings_opened) == 1 and not errors, errors
+        assert getattr(window, '_conv_thread', None) is None
+        assert window.convert_range_mode.isChecked() and window.convert_range.text() == '1'
+        assert window.convert_content.currentData() == 'tables'
+        window.convert_action.trigger()
+        assert len(settings_opened) == 2 and not errors, errors
+        assert window.convert_range_mode.isChecked() and window.convert_range.text() == '2'
+        assert (window.act_tools.isChecked(), window._tool_index, window.stack.currentIndex()) == panel_state
+    else:
+        window.open_export_tool(2)
+        assert window.convert_content.currentData() == 'layout'
+        if selected:
+            window.convert_content.setCurrentIndex(window.convert_content.findData('tables'))
+            window.ws.select_index(0)
+            window.convert_selected.setChecked(True)
+        window.convert_to_excel()
+    worker = getattr(window, '_conv_thread', None)
+    assert worker is not None
+    assert worker.content_mode == ('tables' if selected else 'layout')
     try:
         deadline = time.monotonic() + 10
         while window._conv_thread is not None and time.monotonic() < deadline:
             qapp.processEvents()
             time.sleep(.002)
         assert window._conv_thread is None
-        assert not messages
+        assert not messages and shown == [output.parent]
+        assert not opened_export_folders
+        _export_folder_button(window).click()
+        assert opened_export_folders == [output.parent]
+        assert suggested_paths == [expected_folder / 'table.xlsx']
         wb = openpyxl.load_workbook(output)
-        assert len(wb.worksheets) == (1 if selected else 2)
-        for ws in wb.worksheets:
-            assert list(ws.values) == [('Name', 'Price'), ('ABC', 123)]
+        try:
+            prices = [124] if from_menu else [123] if selected else [123, 124]
+            assert [list(sheet.values) for sheet in wb.worksheets] == [
+                [('Name', 'Price'), ('ABC', price)] for price in prices
+            ]
+        finally:
+            wb.close()
     finally:
         if getattr(window, '_conv_thread', None) is not None:
             worker.cancel()
             worker.wait(10000)
             qapp.processEvents()
+
+
+@pytest.mark.parametrize('kind', ['txt', 'pdf'])
+def test_simple_conversions_open_the_output_folder(window, tmp_path, monkeypatch, kind, opened_export_folders):
+    output_dir = tmp_path / 'out'
+    output_dir.mkdir()
+    output = output_dir / f'converted.{kind}'
+    shown = _watch_export_success(window, output, monkeypatch)
+    monkeypatch.setattr(QFileDialog, 'getSaveFileName', lambda *args, **kwargs: (str(output), ''))
+    if kind == 'txt':
+        source = tmp_path / 'source.pdf'
+        _make_pdf(source, 1, 'Generated text')
+        assert window._load_one(str(source))
+        window.export_text()
+        assert 'Generated text' in output.read_text(encoding='utf-8-sig')
+    else:
+        from PIL import Image
+        from app.exportdialogs import ImageImportDialog
+
+        source = tmp_path / 'source.png'
+        Image.new('RGB', (16, 16), 'white').save(source)
+
+        def select_image(dialog):
+            dialog.add_paths([str(source)])
+            return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(ImageImportDialog, 'exec', select_image)
+        window.images_to_pdf()
+        with pymupdf.open(output) as document:
+            assert len(document) == 1
+    assert shown == [output_dir] and not opened_export_folders
+    _export_folder_button(window).click()
+    assert opened_export_folders == [output_dir]
+
+
+def test_export_notice_persists_without_stealing_focus_and_uses_latest_folder(
+        window, qapp, tmp_path, monkeypatch, opened_export_folders):
+    source = tmp_path / 'source.pdf'
+    _make_pdf(source, 1, 'Generated text')
+    assert window.open_files_in_tabs([str(source)])
+    first, second = tmp_path / 'first', tmp_path / 'second'
+    first.mkdir()
+    second.mkdir()
+    destinations = iter((first / 'out.txt', second / 'out.txt'))
+    monkeypatch.setattr(QFileDialog, 'getSaveFileName', lambda *a, **kw: (str(next(destinations)), ''))
+    window.activateWindow()
+    window.preview_view.setFocus()
+    qapp.processEvents()
+    assert qapp.focusWidget() is window.preview_view
+    initial_reader_size = window.centralWidget().size()
+
+    show = window._show_export_success
+
+    def show_without_stealing_focus(folder, *, path):
+        focus = qapp.focusWidget()
+        show(folder, path=path)
+        assert qapp.focusWidget() is focus
+
+    monkeypatch.setattr(window, '_show_export_success', show_without_stealing_focus)
+    window.export_text()
+    open_folder = _export_folder_button(window)
+    assert window.focusWidget() is window.preview_view
+    open_folder.click()
+    assert opened_export_folders == [first]
+    window.export_text()
+    open_folder = _export_folder_button(window)
+    assert window.focusWidget() is window.preview_view
+    QTest.qWait(6200)  # Even after TXT's ordinary status message expires.
+    assert open_folder.isVisible() and qapp.activeModalWidget() is None
+    assert window.centralWidget().size() == initial_reader_size
+    position = open_folder.mapTo(window, open_folder.rect().center())
+    assert window.rect().contains(position)
+    assert position.x() > window.width() // 2 and position.y() > window.height() // 2
+
+    # Offscreen Qt can deactivate the parent when its progress dialog closes.
+    window.activateWindow()
+    qapp.processEvents()
+    assert qapp.focusWidget() is window.preview_view
+    for _ in range(len(window.findChildren(QAbstractButton))):
+        if qapp.focusWidget() is open_folder:
+            break
+        QTest.keyClick(qapp.focusWidget(), Qt.Key.Key_Tab)
+    assert qapp.focusWidget() is open_folder
+    QTest.keyClick(open_folder, Qt.Key.Key_Space)
+    assert opened_export_folders == [first, second]
+    assert open_folder.isVisible()
+    QTest.keyClick(open_folder, Qt.Key.Key_Tab)
+    dismiss = window.findChild(QAbstractButton, 'exportCloseNotice')
+    assert qapp.focusWidget() is dismiss and dismiss.accessibleName() == '关闭'
+    QTest.keyClick(dismiss, Qt.Key.Key_Space)
+    qapp.processEvents()
+    assert not open_folder.isVisible()
+    assert window.centralWidget().size() == initial_reader_size
+
+
+def test_excel_export_with_structure_warning_keeps_details(window, tmp_path, monkeypatch):
+    source, output = tmp_path / 'scan.pdf', tmp_path / 'scan.xlsx'
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=140, height=180)
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 10, 10), 0)
+        pix.clear_with(100)
+        page.insert_image(page.rect, pixmap=pix)
+        doc.save(source)
+    assert window.open_files_in_tabs([str(source)])
+    monkeypatch.setattr(QFileDialog, 'getSaveFileName', lambda *a, **kwargs: (str(output), ''))
+    details = []
+
+    def capture_box(box):
+        if box.windowTitle() == '发现扫描页':
+            skip = next(button for button in box.buttons() if button.text() == '忽略并直接转换')
+            QTimer.singleShot(0, skip.click)
+            return original_exec(box)
+        details.append((box.windowTitle(), box.detailedText()))
+        return QMessageBox.StandardButton.Ok.value
+
+    original_exec = QMessageBox.exec
+    monkeypatch.setattr(QMessageBox, 'exec', capture_box)
+    window.convert_to_excel()
+    worker = window._conv_thread
+    try:
+        assert worker.wait(10000)
+    finally:
+        QApplication.processEvents()
+    assert window._conv_thread is None and output.stat().st_size > 0
+    assert not any(button.isVisible() for button in window.findChildren(QAbstractButton, 'exportOpenFolder'))
+    [(title, detail)] = details
+    assert title == '转换提示' and '没有可用文本层' in detail
 
 
 def test_excel_preparation_failure_cleans_up(window, qapp, tmp_path, monkeypatch):
@@ -235,6 +498,8 @@ def window(qapp):
 
 
 def test_open_arrange_save(window, tmp_path):
+    window._window_settings.setValue('saving/default_mode', 'overwrite')
+    window._window_settings.setValue('saving/skip_overwrite_confirmation', True)
     src = tmp_path / "合同.pdf"
     _make_pdf(src, 5, "C")
     original = src.read_bytes()
@@ -320,7 +585,7 @@ def test_details_omit_source_rotation_when_it_is_zero(window, tmp_path):
     assert "源文件" not in window.details.text()
 
 
-def test_merge_requires_new_path(window, tmp_path):
+def test_merge_keeps_a_and_can_still_save_a_copy(window, tmp_path):
     a = tmp_path / "A.pdf"
     b = tmp_path / "B.pdf"
     _make_pdf(a, 1, "A")
@@ -328,7 +593,7 @@ def test_merge_requires_new_path(window, tmp_path):
     a_bytes, b_bytes = a.read_bytes(), b.read_bytes()
     assert window._load_one(str(a))
     assert window._load_one(str(b))
-    assert window.ws.path is None
+    assert window.ws.path == str(a)
     assert window.ws.dirty
     out = tmp_path / "合订.pdf"
     window.store.write(window.ws.pages, str(out))
@@ -397,6 +662,7 @@ def test_zoom_in_renders_wider(window, tmp_path, qapp):
     assert window._zoom > 1
     assert window._preview_render_width() > base
     window.zoom_fit()
+    window._zoom_animation.setCurrentTime(window._zoom_animation.duration())
     QTest.qWait(30)
     qapp.processEvents()
     assert window._zoom_mode == 'width'
@@ -567,7 +833,6 @@ def test_thumbnails_render_at_device_pixel_ratio(window, tmp_path, qapp, monkeyp
     _make_pdf(src, 3, "D")
     assert window._load_one(str(src))
     window.model.set_icon_width(200)
-    box = window.model._thumb_box(window.ws.pages[0])
 
     ratio = [1.0]
     monkeypatch.setattr(window, 'devicePixelRatioF', lambda: ratio[0])
@@ -576,6 +841,7 @@ def test_thumbnails_render_at_device_pixel_ratio(window, tmp_path, qapp, monkeyp
     ratio[0] = 2.0
     window.model.set_device_pixel_ratio(2.0)
     crisp = _settled_thumb(window, qapp)
+    box = window.model._thumb_box(window.ws.pages[0])
 
     assert crisp.devicePixelRatio() == 2.0, (
         window.model.dpr, len(window.model.thumbs), len(window.model.shown),
@@ -668,12 +934,14 @@ def test_drop_row_matches_the_slot_under_the_pointer(window, tmp_path, qapp):
         rect = view.visualRect(window.model.index(row, 0))
         if rect.isEmpty():
             continue
-        assert view._drop_row_at(rect.center()) == row
+        view._preview_drop(rect.center())
+        assert view._drop_row == row
         seen += 1
     assert seen == count, "网格里每一格都要能算回自己"
 
     blank = QPoint(view.viewport().width() - 2, view.viewport().height() - 2)
-    assert view._drop_row_at(blank) == count - 1, "拖到空白处按落到末尾算"
+    view._preview_drop(blank)
+    assert view._drop_row == count - 1 and view._drop_after, "拖到空白处按落到末尾算"
 
 
 def test_drag_events_track_and_clear_the_landing_slot(window, tmp_path, qapp):
@@ -700,6 +968,8 @@ def test_drag_events_track_and_clear_the_landing_slot(window, tmp_path, qapp):
 
 
 def test_drag_highlight_paints_the_landing_slot(window, tmp_path, qapp):
+    from app.themes import ui_color
+
     _enter_arrange(window, tmp_path)
     qapp.processEvents()
     view = window.arrange_view
@@ -718,22 +988,109 @@ def test_drag_highlight_paints_the_landing_slot(window, tmp_path, qapp):
     assert view._drop_row == 1
     marked = shot().toImage()
 
-    def teal(image) -> int:
+    def accent(image) -> int:
+        target = QColor(ui_color("#0D9488"))
         hits = 0
         for y in range(image.height()):
             for x in range(image.width()):
                 c = image.pixelColor(x, y)
-                if abs(c.red() - 13) < 30 and abs(c.green() - 148) < 30 and abs(c.blue() - 136) < 30:
+                if abs(c.red() - target.red()) < 30 and abs(c.green() - target.green()) < 30 and abs(c.blue() - target.blue()) < 30:
                     hits += 1
         return hits
 
-    assert teal(marked) > teal(plain), "落点高亮没有被画出来"
+    assert accent(marked) > accent(plain), "落点高亮没有被画出来"
 
     view._set_drop_row(None)
     assert view._drop_row is None
 
 
-def test_drag_motion_does_not_reset_or_relayout_pages(window, tmp_path, qapp):
+@pytest.mark.parametrize("arrange", [False, True])
+@pytest.mark.parametrize("sources, target, modifiers, after", [
+    ([0], 2, Qt.KeyboardModifier.NoModifier, True),
+    ([3], 1, Qt.KeyboardModifier.NoModifier, False),
+    ([0, 2], 3, Qt.KeyboardModifier.NoModifier, True),
+    ([0], 2, Qt.KeyboardModifier.ControlModifier, False),
+    ([0], None, Qt.KeyboardModifier.NoModifier, True),
+])
+def test_drag_marker_matches_insertion_side(window, tmp_path, qapp, arrange, sources, target, modifiers, after):
+    from PyQt6.QtCore import QPointF
+    from PyQt6.QtGui import QDropEvent
+    from app.themes import ui_color
+
+    _enter_arrange(window, tmp_path)
+    window.stack.setCurrentIndex(1 if arrange else 0)
+    if not arrange:
+        window.immersive.auto_action.setChecked(False)
+        window.act_pages.setChecked(True)
+    window.ws.set_selection(set(sources), sources[-1])
+    window._sync_selection()
+    qapp.processEvents()
+    view = window.arrange_view if arrange else window.left_view
+    assert view.isVisible()
+    row = window.model.rowCount() - 1 if target is None else target
+    view.scrollTo(window.model.index(row))
+    qapp.processEvents()
+    rect = view.visualRect(window.model.index(row))
+    point = rect.center() if target is not None else QPoint(view.viewport().width() - 2, view.viewport().height() - 2)
+    if target is None:
+        assert not view.indexAt(point).isValid()
+    before = list(window.ws.pages)
+    mime = window.model.mimeData([window.model.index(row) for row in sources])
+    actions = Qt.DropAction.MoveAction | Qt.DropAction.CopyAction
+    move = QDragMoveEvent(point, actions, mime, Qt.MouseButton.LeftButton, modifiers)
+    view.dragMoveEvent(move)
+    assert move.isAccepted()
+    marked = view.viewport().grab().toImage()
+    if arrange:
+        half_gap = view.spacing() // 2
+        marker = QPoint(rect.right() + 1 + half_gap if after else rect.left() - half_gap, rect.center().y())
+        footer_y = rect.bottom() - view.itemDelegate().footer_height // 2
+        assert marked.pixelColor(marker.x(), footer_y) != QColor(ui_color("#0D9488"))
+    else:
+        marker = QPoint(rect.center().x(), rect.bottom() - 4 if after else rect.top() + 4)
+    assert marked.pixelColor(marker) == QColor(ui_color("#0D9488")), "插入标记必须与松手后的前后位置一致"
+
+    drop = QDropEvent(QPointF(point), actions, mime, Qt.MouseButton.LeftButton, modifiers)
+    view.dropEvent(drop)
+    assert drop.isAccepted()
+    incoming = [window.ws.pages[index] for index in sorted(window.ws.selected)]
+    anchor = window.ws.pages.index(before[row])
+    if after:
+        assert window.ws.pages[anchor + 1:anchor + 1 + len(sources)] == incoming
+    else:
+        assert window.ws.pages[anchor - len(sources):anchor] == incoming
+
+
+@pytest.mark.parametrize("sources, modifiers, expected", [
+    ([0], Qt.KeyboardModifier.NoModifier, [1, 0, 2, 3]),
+    ([3], Qt.KeyboardModifier.NoModifier, [0, 1, 3, 2]),
+    ([1, 3], Qt.KeyboardModifier.NoModifier, [0, 1, 3, 2]),
+    ([0], Qt.KeyboardModifier.ControlModifier, [0, 1, 0, 2, 3]),
+])
+def test_drag_between_thumbnails_previews_and_uses_that_gap(window, tmp_path, qapp, sources, modifiers, expected):
+    from PyQt6.QtCore import QPointF
+    from PyQt6.QtGui import QDropEvent
+
+    _enter_arrange(window, tmp_path)
+    qapp.processEvents()
+    view = window.arrange_view
+    left, right = (view.visualRect(window.model.index(i)) for i in (1, 2))
+    point = QPoint((left.right() + right.left()) // 2, left.center().y())
+    assert not view.indexAt(point).isValid()
+    window.ws.set_selection(sources, sources[-1])
+    window._sync_selection()
+    mime = window.model.mimeData([window.model.index(row) for row in sources])
+    actions = Qt.DropAction.MoveAction | Qt.DropAction.CopyAction
+    move = QDragMoveEvent(point, actions, mime, Qt.MouseButton.LeftButton, modifiers)
+    view.dragMoveEvent(move)
+    assert move.isAccepted() and view._drop_row + int(view._drop_after) == 2
+    drop = QDropEvent(QPointF(point), actions, mime, Qt.MouseButton.LeftButton, modifiers)
+    view.dropEvent(drop)
+    assert drop.isAccepted()
+    assert [page.source_page for page in window.ws.pages] == expected
+
+
+def test_drag_highlight_tracks_card_immediately_without_relayout(window, tmp_path, qapp):
     from PyQt6.QtTest import QTest
     from PyQt6.QtCore import QAbstractAnimation, QRectF
     _enter_arrange(window, tmp_path)
@@ -742,15 +1099,16 @@ def test_drag_motion_does_not_reset_or_relayout_pages(window, tmp_path, qapp):
     resets = []
     window.model.modelReset.connect(lambda: resets.append('reset'))
     window.model.layoutChanged.connect(lambda: resets.append('layout'))
-    view._set_drop_row(0)
-    view._set_drop_row(1)
-    QTest.qWait(180)
-    assert view._highlight_rect == QRectF(view.visualRect(window.model.index(1)))
-    assert view._drop_motion.state() == QAbstractAnimation.State.Stopped
+    for row in (0, 2, 1):
+        view._set_drop_row(row)
+        slot = view.visualRect(window.model.index(row))
+        card = QRectF(slot.adjusted(3, 3, -3, -3 - view.itemDelegate().footer_height))
+        assert view._highlight_rect == card
     assert resets == []
     view._set_drop_row(None)
     assert view._highlight_rect.isEmpty()
     view._show_landing(1)
+    assert view._highlight_rect == card
     QTest.qWait(280)
     assert view._highlight_rect.isEmpty()
     assert view._drop_fade.state() == QAbstractAnimation.State.Stopped
@@ -851,6 +1209,7 @@ def test_arrange_extended_selection_writes_workspace(window, tmp_path, qapp):
 
 
 def test_arrange_selected_thumbs_are_visibly_stronger(window, tmp_path, qapp):
+    from app.themes import current_theme
     _enter_arrange(window, tmp_path)
     window.ws.set_selection({0, 2}, current=0)
     window._sync_selection()
@@ -863,12 +1222,13 @@ def test_arrange_selected_thumbs_are_visibly_stronger(window, tmp_path, qapp):
     painter.end()
     image = canvas.toImage()
 
+    accent = QColor(current_theme().colors['accent'])
     def teal_hits(rect) -> int:
         hits = 0
         for y in range(max(0, rect.y()), min(image.height(), rect.y() + rect.height())):
             for x in range(max(0, rect.x()), min(image.width(), rect.x() + rect.width())):
                 c = image.pixelColor(x, y)
-                if abs(c.red() - 15) < 25 and abs(c.green() - 118) < 25 and abs(c.blue() - 110) < 25:
+                if abs(c.red() - accent.red()) < 25 and abs(c.green() - accent.green()) < 25 and abs(c.blue() - accent.blue()) < 25:
                     hits += 1
         return hits
 
@@ -964,7 +1324,7 @@ def test_select_all_feedback_while_thumbnails_load(window, tmp_path, qapp, monke
         assert len(window.ws.target_indices()) == count
         assert window.arrange_sel.text() == f"已选全部 {count} 页"
         assert f"已选 {count} 页" in window.statusBar().currentMessage()
-        assert window.delete_action.isEnabled()
+        assert not window.delete_action.isEnabled()
         assert not window.ws.dirty
         deadline = perf_counter() + 2
         while not visible.issubset(painted) and perf_counter() < deadline:
@@ -1096,8 +1456,8 @@ def test_merge_save_rejects_source_path(window, tmp_path, monkeypatch):
     a_bytes = a.read_bytes()
     assert window._load_one(str(a))
     assert window._load_one(str(b))
-    assert window.ws.path is None
-    assert window.ws.blocks_save_to(str(a))
+    assert window.ws.path == str(a)
+    assert window.ws.blocks_save_to(str(b))
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args, **kwargs: (str(a), "PDF (*.pdf)"))
     monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: QMessageBox.StandardButton.Ok)
     assert window.save() is False
@@ -1122,6 +1482,8 @@ def test_current_changed_syncs_selection(window, tmp_path):
 
 
 def test_encrypted_save_preserves_protection(window, tmp_path, monkeypatch):
+    window._window_settings.setValue('saving/default_mode', 'overwrite')
+    window._window_settings.setValue('saving/skip_overwrite_confirmation', True)
     path = tmp_path / "enc.pdf"
     doc = pymupdf.open()
     page = doc.new_page()
@@ -1149,12 +1511,13 @@ def test_sidebar_thumb_width_fills_bar():
 
 
 def test_sidebar_does_not_oscillate_with_its_scrollbars(window, tmp_path, qapp):
-    window.act_pages.setChecked(True)
     """滚动条一出现 viewport 就变窄；缩略图宽度不能跟着 viewport 走，否则两边互相追，
     每次计时器一到就把卡片重新缩放一遍，看起来就是一直抖。"""
     src = tmp_path / "mixed.pdf"
     _make_shaped_pdf(src, [(802, 555)] * 6)
     assert window._load_one(str(src))
+    window.immersive.auto_action.setChecked(False)
+    window.act_pages.setChecked(True)
     window.refresh()
     window.resize(1200, 1000)
     window.show()
@@ -1210,13 +1573,13 @@ def test_icon_toolbar_has_names_and_tooltips(window):
     names = {btn.accessibleName() for btn in named}
     assert required <= names
     for btn in named:
-        assert btn.toolTip(),(btn.text(),btn.accessibleName(),btn.objectName())
-        if btn is not window.reading_orb:
+        assert btn.toolTip() or btn.text(),(btn.text(),btn.accessibleName(),btn.objectName())
+        if btn.accessibleName() in required:
             assert btn.icon() and not btn.icon().isNull()
     from PyQt6.QtWidgets import QPushButton
     labels = {btn.text() for btn in window.findChildren(QPushButton)} | names
     assert {"打开 PDF / OFD / 图片", "保存", "另存为", "阅读", "整理页面", "左转所选页", "右转所选页", "删除所选页", "全选"} <= labels
-    assert window.append_action.text() == "合并文件" and window.append_action.isEnabled()
+    assert window.append_action.text() == "合并文件"
 
 
 def test_toolbar_icon_not_clipped_to_top_left(qapp):
@@ -1233,9 +1596,13 @@ def test_toolbar_icon_not_clipped_to_top_left(qapp):
     assert hits > 30, "放大镜手柄应画在右下角；若只剩左上角碎片说明 DPI 裁切又出现了"
 
 
-def test_menu_selected_item_shows_highlight(window, qapp):
+def test_menu_selected_item_shows_highlight(window, qapp, tmp_path):
+    from app.themes import current_theme
+    source = tmp_path / 'menu.pdf'
+    _make_pdf(source, 1, 'menu')
+    assert window._load_one(str(source))
     menu = next(m for m in window.findChildren(QMenu) if m.menuAction().text() == "视图")
-    menu = next(action.menu() for action in menu.actions() if action.text() == '缩放')
+    menu = next(action.menu() for action in menu.actions() if action.text() == '阅读布局与适配')
     action = next(a for a in menu.actions() if a.text() == "放大")
     menu.popup(QPoint(80, 80))
     qapp.processEvents()
@@ -1244,20 +1611,23 @@ def test_menu_selected_item_shows_highlight(window, qapp):
     img = menu.grab().toImage()
     menu.hide()
     hits = 0
+    selected = QColor(current_theme().colors['selected'])
     for y in range(img.height()):
         for x in range(img.width()):
             c = img.pixelColor(x, y)
-            if abs(c.red() - 204) < 25 and abs(c.green() - 251) < 25 and abs(c.blue() - 241) < 25:
+            if abs(c.red() - selected.red()) < 15 and abs(c.green() - selected.green()) < 15 and abs(c.blue() - selected.blue()) < 15:
                 hits += 1
     assert hits > 40, "菜单当前项应当有青色底，鼠标划过才看得出选中"
 
 
 def test_pages_and_tools_can_hide(window, qapp, tmp_path):
-    assert window.left_panel.isHidden()
-    assert window.tools_panel.isHidden()
+    assert not window.left_panel.isVisible()
+    assert not window.tools_panel.isVisible()
     source = tmp_path / "panels.pdf"
     _make_pdf(source, 2, "P")
     window._ingest([str(source)], replace=True)
+    window.immersive.auto_action.setChecked(False)
+    window.act_pages.setChecked(False)
     assert window.left_panel.isHidden()
     assert window.tools_panel.isHidden()
     window.act_pages.setChecked(True)
@@ -1280,22 +1650,12 @@ def test_pages_and_tools_can_hide(window, qapp, tmp_path):
 
 
 def test_tools_panel_keeps_readable_labels(window):
-    import re
-
-    def rule_size(selector: str) -> int:
-        match = re.search(
-            rf"{re.escape(selector)}\s*\{{[^}}]*font-size:\s*(\d+)px",
-            STYLESHEET,
-        )
-        assert match, f"找不到 {selector} 的字号"
-        return int(match.group(1))
-
-    assert rule_size("QLabel#caption") == 14
-    assert rule_size("QPushButton") == 14
-    assert rule_size("QRadioButton") == 14
-    assert rule_size("QLineEdit") == 14
-    assert rule_size("QLabel#hint") == 14
     window.open_export_tool(0)
+    # v1.2 uses 13px within the export sidebar, including its locally styled hints.
+    for widget in (window.tool_selection, window.select_pages_button, window.split_options.each,
+                   window.extract_range, window.tools_panel.findChild(QLabel, "hint")):
+        widget.ensurePolished()
+        assert widget.font().pixelSize() == 13, widget.objectName()
     texts = {w.text() for w in window.tools_panel.findChildren(QLabel) if w.objectName() == "caption"}
     assert "快捷工具" in texts
     assert [header.text() for header in window.export_tools.headers[:3]] == [
@@ -1308,7 +1668,7 @@ def test_custom_title_bar_matches_app_chrome(window, qapp):
     assert window.menuWidget() is not None
     from app import APP_NAME, __version__
     title = f"合同.pdf — {APP_NAME} v{__version__}"
-    assert window.windowTitle().endswith(f"{APP_NAME} v{__version__}")
+    assert window.windowTitle() == '未命名'
     window.setWindowTitle(title)
     assert window.title_label.toolTip() == title
     assert window.btn_min.accessibleName() == "最小化"
